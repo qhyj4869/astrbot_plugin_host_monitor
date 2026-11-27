@@ -1,0 +1,9 @@
+# 采集与文本报告只用 Python 标准库（/proc、/sys、statvfs、socket、platform 等），
+# 不需要 psutil / aiohttp / Pillow。
+#
+# 图片输出（配置项 render_mode=image，默认值）需要 Playwright 驱动无头 Chromium：
+playwright>=1.40
+# 装完还要准备浏览器（首次约 150MB）：
+#   playwright install chromium
+#   # 容器 / 精简系统可能还需要：playwright install-deps chromium
+# 不想用图片模式就把 render_mode 设为 text，这样插件不依赖任何第三方包。
