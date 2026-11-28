@@ -106,7 +106,7 @@ def build_compact_report(snapshot: dict[str, Any]) -> str:
         f"　下载 {human_rate(network.get('download_rate', 0.0))}"
     )
     lines.append(f"运行进程:{processes.get('processes', 0)}个")
-    lines.append(f"网络监听:{connections.get('listen', 0)}个")
+    lines.append(f"网络连接:{connections.get('listen', 0)}个")
     lines.append(f"数据范围:{(snapshot.get('scope') or {}).get('label', '未知')}")
     lines.append(f"当前时间:{time.strftime('%Y-%m-%d %H:%M:%S')}")
     lines.append(f"开机时长:{format_uptime_dhms(snapshot.get('uptime', 0.0))}")

@@ -288,7 +288,7 @@ def build_compact_html(snapshot: dict[str, Any]) -> str:
                 f"下载 {human_rate(network.get('download_rate', 0.0))}",
             ),
             _row("运行进程", f"{processes.get('processes', 0)}个"),
-            _row("网络监听", f"{connections.get('listen', 0)}个"),
+            _row("网络连接", f"{connections.get('listen', 0)}个"),
             _row("数据范围", (snapshot.get("scope") or {}).get("label", "未知")),
             _row("开机时长", format_uptime_dhms(snapshot.get("uptime", 0.0))),
         ]
