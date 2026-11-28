@@ -1,6 +1,17 @@
 # 主机状态
 
+![version](https://img.shields.io/badge/version-v2.1.0-blue) ![AstrBot](https://img.shields.io/badge/AstrBot-%E2%89%A54.0.0-orange) ![license](https://img.shields.io/badge/license-MIT-green)
+
 查看运行 AstrBot 的 Linux 主机或容器状态。默认输出图片，也可切换为纯文本。
+
+<img src="docs/images/compact.png" alt="状态概览" width="620">
+
+<details>
+<summary><b>状态详情图</b>（点击展开）</summary>
+
+<img src="docs/images/detail.png" alt="状态详情" width="620">
+
+</details>
 
 - `/服务器状态`：常用信息概览
 - `/主机详情`：系统、磁盘、网络和进程详情
