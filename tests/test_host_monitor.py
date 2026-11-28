@@ -1,7 +1,13 @@
 from __future__ import annotations
 
+import asyncio
 import json
+import os
+import re
 import sys
+import tempfile
+import time
+import types
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -9,6 +15,55 @@ from unittest.mock import AsyncMock, patch
 
 PLUGIN_DIR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PLUGIN_DIR.parent))
+
+# 测试在宿主机 Python（未安装 AstrBot，AstrBot 跑在容器里）上运行，
+# main.py 顶层导入 astrbot.api，这里注入最小 stub 让单测无需 AstrBot。
+if "astrbot" not in sys.modules:
+    try:  # 已安装真实 AstrBot 时优先使用
+        import astrbot.api  # noqa: F401
+    except ImportError:
+        _astrbot = types.ModuleType("astrbot")
+        _api = types.ModuleType("astrbot.api")
+        _api.logger = __import__("logging").getLogger("astrbot-test")
+        _api.AstrBotConfig = dict
+        _event = types.ModuleType("astrbot.api.event")
+
+        class _AstrMessageEvent:  # 仅用于类型注解
+            pass
+
+        class _Filter:
+            @staticmethod
+            def command(_name, alias=None):  # noqa: ANN001 - 装饰器工厂
+                def decorator(func):
+                    return func
+
+                return decorator
+
+        _event.AstrMessageEvent = _AstrMessageEvent
+        _event.filter = _Filter()
+        _star = types.ModuleType("astrbot.api.star")
+
+        class _Star:
+            def __init__(self, context=None):
+                self.context = context
+
+            async def terminate(self):
+                return None
+
+        def _register(*_args, **_kwargs):
+            def decorator(cls):
+                return cls
+
+            return decorator
+
+        _star.Context = object
+        _star.Star = _Star
+        _star.register = _register
+        _astrbot.api = _api
+        sys.modules["astrbot"] = _astrbot
+        sys.modules["astrbot.api"] = _api
+        sys.modules["astrbot.api.event"] = _event
+        sys.modules["astrbot.api.star"] = _star
 
 from astrbot_plugin_host_monitor import collector, renderer, textreports  # noqa: E402
 from astrbot_plugin_host_monitor.main import HostMonitorPlugin  # noqa: E402
@@ -94,8 +149,9 @@ def sample_snapshot() -> dict:
 class ReportTests(unittest.TestCase):
     def test_compact_uses_listen_count_and_scope(self) -> None:
         report = textreports.build_compact_report(sample_snapshot())
-        self.assertIn("网络连接:7个", report)
-        self.assertNotIn("网络连接:99个", report)
+        self.assertIn("监听端口:7个", report)
+        self.assertNotIn("监听端口:99个", report)
+        self.assertNotIn("网络连接:7个", report)
         self.assertIn("数据范围:宿主机（KVM 虚拟机）", report)
 
     def test_detail_includes_configured_disk_path(self) -> None:
@@ -122,6 +178,15 @@ class ReportTests(unittest.TestCase):
         html = renderer.build_detail_html(snapshot)
         self.assertNotIn("<script>", html)
         self.assertIn("&lt;script&gt;", html)
+
+    def test_compact_time_uses_collected_at(self) -> None:
+        snapshot = sample_snapshot()
+        snapshot["collected_at"] = 1_700_000_000  # 固定时间戳，避免受缓存/渲染时刻影响
+        report = textreports.build_compact_report(snapshot)
+        expected = time.strftime(
+            "%Y-%m-%d %H:%M:%S", time.localtime(1_700_000_000)
+        )
+        self.assertIn(f"当前时间:{expected}", report)
 
 
 class CollectorTests(unittest.IsolatedAsyncioTestCase):
@@ -259,6 +324,143 @@ class ConfigTests(unittest.TestCase):
             schema = json.load(handle)
         for key in ("admin_only", "allowed_users", "extended_metrics", "snapshot_cache_ttl"):
             self.assertIn(key, schema)
+
+    def test_version_single_sourced_from_metadata(self) -> None:
+        from astrbot_plugin_host_monitor.main import PLUGIN_VERSION
+
+        metadata = (PLUGIN_DIR / "metadata.yaml").read_text(encoding="utf-8")
+        match = re.search(r"^\s*version\s*:\s*(\S+)", metadata, re.MULTILINE)
+        self.assertIsNotNone(match)
+        self.assertEqual(PLUGIN_VERSION, match.group(1).strip("\"'").lstrip("vV"))
+
+
+class PartitionTests(unittest.TestCase):
+    """网络文件系统不调 statvfs；同文件系统的 disk_path 不重复统计。"""
+
+    @staticmethod
+    def _mounts(*lines: str) -> str:
+        return "\n".join(lines) + "\n"
+
+    def test_network_fs_reported_without_statvfs(self) -> None:
+        mounts = self._mounts(
+            "server:/share /mnt/nfs nfs4 rw,relatime 0 0",
+            "fuse.sshfs /mnt/ssh fuse.sshfs rw 0 0",
+            "/dev/sda1 / ext4 rw,relatime 0 0",
+        )
+        with (
+            patch.object(collector, "read_text", return_value=mounts),
+            patch.object(
+                collector, "statvfs_usage", return_value=(10.0, 100, 50, 50)
+            ) as statvfs,
+        ):
+            partitions = collector.collect_partitions("/")
+        by_mount = {item["mountpoint"]: item for item in partitions}
+        self.assertIn("/mnt/nfs", by_mount)
+        self.assertEqual(by_mount["/mnt/nfs"]["total"], 0)
+        self.assertEqual(by_mount["/mnt/nfs"]["fstype"], "nfs4")
+        self.assertIn("/mnt/ssh", by_mount)
+        # statvfs 只允许为本地文件系统调用
+        self.assertEqual([call.args[0] for call in statvfs.call_args_list], ["/"])
+
+    def test_disk_path_on_same_filesystem_not_duplicated(self) -> None:
+        mounts = self._mounts("/dev/sda1 / ext4 rw,relatime 0 0")
+        with (
+            patch.object(collector, "read_text", return_value=mounts),
+            patch.object(collector, "statvfs_usage", return_value=(10.0, 100, 50, 50)),
+            patch.object(
+                collector.os, "stat", return_value=SimpleNamespace(st_dev=42)
+            ),
+        ):
+            partitions = collector.collect_partitions("/var")
+        mountpoints = [item["mountpoint"] for item in partitions]
+        self.assertEqual(mountpoints.count("/"), 1)
+        self.assertNotIn("/var", mountpoints)
+
+    def test_disk_path_on_other_filesystem_appended(self) -> None:
+        mounts = self._mounts("/dev/sda1 / ext4 rw,relatime 0 0")
+        stat_results = [SimpleNamespace(st_dev=1), SimpleNamespace(st_dev=2)]
+        with (
+            patch.object(collector, "read_text", return_value=mounts),
+            patch.object(collector, "statvfs_usage", return_value=(10.0, 100, 50, 50)),
+            patch.object(collector.os, "stat", side_effect=stat_results),
+        ):
+            partitions = collector.collect_partitions("/data")
+        mountpoints = [item["mountpoint"] for item in partitions]
+        self.assertIn("/", mountpoints)
+        self.assertIn("/data", mountpoints)
+
+    def test_decode_mount_field_octal_escapes(self) -> None:
+        self.assertEqual(
+            collector.decode_mount_field("/mnt/a\\040b\\011c\\012d\\134e"),
+            "/mnt/a b\tc\nd\\e",
+        )
+
+    def test_sanitize_field_strips_control_characters(self) -> None:
+        self.assertEqual(collector.sanitize_field("bad\nname\tvalue"), "bad?name?value")
+
+    def test_compute_cpu_usage_handles_core_count_change(self) -> None:
+        before = [[0, 100], [0, 100], [0, 100]]  # cpu + 2 核
+        after = [[50, 200], [50, 200]]  # cpu + 1 核（热插拔）
+        total, per_core = collector.compute_cpu_usage(before, after)
+        self.assertEqual(len(per_core), 1)
+        self.assertAlmostEqual(total, 50.0)
+
+
+class RendererTests(unittest.IsolatedAsyncioTestCase):
+    async def test_render_after_close_fails_fast(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            image_renderer = renderer.ImageRenderer(tmp)
+            await image_renderer.close()
+            path, error = await image_renderer.render("<html></html>", prefix="compact")
+        self.assertIsNone(path)
+        self.assertIn("已关闭", error or "")
+
+    async def test_close_is_idempotent(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            image_renderer = renderer.ImageRenderer(tmp)
+            await image_renderer.close()
+            await image_renderer.close()  # 不应抛异常
+
+    def test_prune_only_removes_plugin_images(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            foreign = Path(tmp) / "someone-else.png"
+            foreign.write_bytes(b"x")
+            expired = Path(tmp) / "compact-20200101-000000-000.png"
+            expired.write_bytes(b"x")
+            old = time.time() - 2 * 24 * 3600
+            os.utime(expired, (old, old))
+            image_renderer = renderer.ImageRenderer(tmp)
+            image_renderer._prune()
+            self.assertTrue(foreign.exists())
+            self.assertFalse(expired.exists())
+
+
+class RateLimitTests(unittest.TestCase):
+    def test_repeat_sender_within_cooldown_rejected(self) -> None:
+        plugin = SimpleNamespace(_last_request={})
+        first = SimpleNamespace(get_sender_id=lambda: "user-1")
+        again = SimpleNamespace(get_sender_id=lambda: "user-1")
+        other = SimpleNamespace(get_sender_id=lambda: "user-2")
+        self.assertFalse(HostMonitorPlugin._rate_limited(plugin, first))
+        self.assertTrue(HostMonitorPlugin._rate_limited(plugin, again))
+        # 被拒绝的尝试不刷新计时；其他发送者不受影响
+        self.assertFalse(HostMonitorPlugin._rate_limited(plugin, other))
+
+
+class SnapshotCacheTests(unittest.IsolatedAsyncioTestCase):
+    async def test_snapshot_reused_within_ttl(self) -> None:
+        plugin = object.__new__(HostMonitorPlugin)
+        plugin._snapshot_lock = asyncio.Lock()
+        plugin._snapshot_cache = {}
+        plugin.cache_ttl = 60.0
+        plugin._snapshot = AsyncMock(return_value={"ok": True})
+        first = await plugin._get_snapshot(include_deep=False, process_mode="count")
+        second = await plugin._get_snapshot(include_deep=False, process_mode="count")
+        self.assertEqual(first, {"ok": True})
+        self.assertEqual(plugin._snapshot.await_count, 1)
+        plugin.cache_ttl = 0.0
+        await plugin._get_snapshot(include_deep=False, process_mode="count")
+        self.assertEqual(plugin._snapshot.await_count, 2)
 
 
 if __name__ == "__main__":

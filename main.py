@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
+import time
 from typing import Any
 
 from astrbot.api import AstrBotConfig, logger
@@ -28,6 +30,32 @@ from .textreports import (
 
 PLUGIN_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(PLUGIN_DIR, "data")
+
+RENDER_CALL_TIMEOUT = 90.0  # 单次图片渲染的整体超时（含浏览器启动），超时回退文本
+COMMAND_COOLDOWN = 5.0  # 同一发送者两条命令的最小请求间隔（秒），纯内存冷却，不进配置
+PLUGIN_VERSION_FALLBACK = "2.1.0"  # metadata.yaml 读不到时的兜底版本
+
+
+def _read_plugin_version() -> str:
+    """从 metadata.yaml 读取 version（极简正则解析，导入时不依赖 PyYAML）。
+
+    metadata.yaml 是版本号的唯一来源；解析失败时退回兜底常量。
+    """
+    try:
+        with open(os.path.join(PLUGIN_DIR, "metadata.yaml"), encoding="utf-8") as fh:
+            for line in fh:
+                match = re.match(r"\s*version\s*:\s*(\S+)", line)
+                if match:
+                    value = match.group(1).strip().strip("\"'")
+                    if value:
+                        # metadata 写作 v2.1.0，注册信息沿用历史的 2.1.0 形式
+                        return value[1:] if value[:1] in ("v", "V") else value
+    except OSError:
+        pass
+    return PLUGIN_VERSION_FALLBACK
+
+
+PLUGIN_VERSION = _read_plugin_version()
 
 
 # --------------------------------------------------------------------------- #
@@ -64,7 +92,7 @@ def _safe_bool(value: Any, fallback: bool) -> bool:
     "astrbot_plugin_host_monitor",
     "local",
     "查看 Linux 主机状态",
-    "2.1.0",
+    PLUGIN_VERSION,
 )
 class HostMonitorPlugin(Star):
     """主机状态插件。"""
@@ -76,9 +104,10 @@ class HostMonitorPlugin(Star):
         self._renderer = ImageRenderer(os.path.join(DATA_DIR, IMAGE_DIRNAME))
         self._snapshot_lock = asyncio.Lock()
         self._snapshot_cache: dict[tuple[bool, str], tuple[float, dict[str, Any]]] = {}
+        self._last_request: dict[str, float] = {}  # 发送者 -> 上次放行的时刻
 
         logger.info(
-            "主机状态插件 v2.1.0 已加载"
+            f"主机状态插件 v{PLUGIN_VERSION} 已加载"
             f"（采样间隔 {self.sample_interval}s，磁盘 {self.disk_path}，"
             f"网卡 {self.network_interface or '全部物理网卡'}，"
             f"输出 {'图片' if self.render_mode == 'image' else '文本'}）"
@@ -88,6 +117,9 @@ class HostMonitorPlugin(Star):
     # 配置
     # ------------------------------------------------------------------ #
     def _reload_settings(self) -> None:
+        # AstrBot 在“保存后重载插件”时会重新实例化本类，因此本方法随
+        # __init__ 再次执行；没有可靠的配置更新事件可订阅，这里显式打一条
+        # 日志便于确认配置确实生效（README 的重载提示由文档侧另行加强）。
         cfg = self.config
         self.disk_path = str(cfg.get("disk_path") or "/")
         self.network_interface = str(cfg.get("network_interface") or "").strip()
@@ -122,6 +154,12 @@ class HostMonitorPlugin(Star):
                 "主机状态：配置的网卡 %s 不存在，网络速率将显示为 0",
                 self.network_interface,
             )
+        logger.info(
+            f"主机状态：配置已（重）加载（输出 {'图片' if self.render_mode == 'image' else '文本'}，"
+            f"采样间隔 {self.sample_interval}s，磁盘 {self.disk_path}，"
+            f"网卡 {self.network_interface or '全部物理网卡'}，"
+            f"快照缓存 {self.cache_ttl}s，仅管理员 {self.admin_only}）"
+        )
 
     def _allowed(self, event: AstrMessageEvent) -> bool:
         """管理员、白名单用户或开放模式决定是否可以采集主机信息。"""
@@ -134,6 +172,27 @@ class HostMonitorPlugin(Star):
             return bool(event.is_admin())
         except Exception:  # noqa: BLE001 - 权限异常时按拒绝处理
             return False
+
+    def _rate_limited(self, event: AstrMessageEvent) -> bool:
+        """按发送者做简单冷却：COMMAND_COOLDOWN 秒内重复请求直接拒绝。
+
+        采集侧已有快照缓存去重，这里进一步限制渲染开销（图片渲染最贵）。
+        被拒绝的尝试不刷新计时，避免持续刷屏的人永远放行不了。
+        """
+        sender = str(event.get_sender_id() or "").strip() or "_unknown_"
+        now = time.monotonic()
+        last = self._last_request.get(sender)
+        if last is not None and now - last < COMMAND_COOLDOWN:
+            return True
+        if len(self._last_request) > 1024:  # 长期运行后防止字典无限增长
+            cutoff = now - COMMAND_COOLDOWN
+            self._last_request = {
+                key: stamp
+                for key, stamp in self._last_request.items()
+                if stamp > cutoff
+            }
+        self._last_request[sender] = now
+        return False
 
     # ------------------------------------------------------------------ #
     # 采集与渲染
@@ -195,13 +254,23 @@ class HostMonitorPlugin(Star):
                     disk_path=self.disk_path,
                     sections=self.sections,
                 )
-            path = await self._renderer.render(html_text, prefix=kind)
+            # 调用方整体超时兜底：防止锁被渲染长时间占住
+            path, render_error = await asyncio.wait_for(
+                self._renderer.render(html_text, prefix=kind),
+                timeout=RENDER_CALL_TIMEOUT,
+            )
+        except TimeoutError:
+            logger.warning(
+                f"主机状态：{kind} 图片渲染超时（>{RENDER_CALL_TIMEOUT:.0f}s），回退纯文本"
+            )
+            return None
         except Exception as exc:  # noqa: BLE001 - 渲染异常一律回退文本
             logger.warning(f"主机状态：{kind} 图片渲染异常，回退纯文本: {exc}")
             return None
         if not path:
+            # 错误取自 render() 持锁期间算好的返回值，不用 last_error（有竞态）
             logger.warning(
-                f"主机状态：{kind} 图片渲染失败，回退纯文本（{self._renderer.last_error}）"
+                f"主机状态：{kind} 图片渲染失败，回退纯文本（{render_error}）"
             )
         return path
 
@@ -214,6 +283,9 @@ class HostMonitorPlugin(Star):
         if not self._allowed(event):
             yield event.plain_result("无权查看主机状态。")
             return
+        if self._rate_limited(event):
+            yield event.plain_result("请求太频繁，请稍后再试。")
+            return
         try:
             snapshot = await self._get_snapshot(include_deep=False, process_mode="count")
         except Exception as exc:  # noqa: BLE001 - 兜底，避免采集异常导致插件不可用
@@ -224,7 +296,12 @@ class HostMonitorPlugin(Star):
         if image_path:
             yield event.image_result(image_path)
             return
-        yield event.plain_result(build_compact_report(snapshot))
+        try:
+            text = build_compact_report(snapshot)
+        except Exception:  # noqa: BLE001 - 文本回退也不能把命令弄崩
+            logger.error("生成纯文本状态报告失败", exc_info=True)
+            text = "生成状态报告失败，请查看 AstrBot 日志。"
+        yield event.plain_result(text)
 
     # ------------------------------------------------------------------ #
     # 指令：状态详情
@@ -234,6 +311,9 @@ class HostMonitorPlugin(Star):
         """查看服务器详情。"""
         if not self._allowed(event):
             yield event.plain_result("无权查看主机状态。")
+            return
+        if self._rate_limited(event):
+            yield event.plain_result("请求太频繁，请稍后再试。")
             return
         try:
             snapshot = await self._get_snapshot(include_deep=True, process_mode="details")
@@ -245,7 +325,12 @@ class HostMonitorPlugin(Star):
         if image_path:
             yield event.image_result(image_path)
             return
-        yield event.plain_result(self._render_detail(snapshot))
+        try:
+            text = self._render_detail(snapshot)
+        except Exception:  # noqa: BLE001 - 文本回退也不能把命令弄崩
+            logger.error("生成纯文本详情报告失败", exc_info=True)
+            text = "生成状态详情失败，请查看 AstrBot 日志。"
+        yield event.plain_result(text)
 
     async def terminate(self) -> None:
         """插件卸载 / 停用时释放浏览器。"""

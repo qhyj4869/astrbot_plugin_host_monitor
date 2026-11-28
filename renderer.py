@@ -1,6 +1,6 @@
 """主机状态图片渲染（Playwright + Chromium）。
 
-`render_mode=image` 时使用。渲染失败返回 None，由调用方改为发送文本。
+`render_mode=image` 时使用。渲染失败返回 (None, 错误信息)，由调用方改为发送文本。
 """
 
 from __future__ import annotations
@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import html
 import os
+import re
 import time
 from typing import Any
 
@@ -17,7 +18,7 @@ from .collector import (
     human_bytes,
     human_rate,
 )
-from .textreports import os_version, storage_totals
+from .textreports import DEFAULT_PARTITION_MOUNTS, os_version, storage_totals
 
 TITLE = "主机状态"
 IMAGE_DIRNAME = "images"
@@ -50,6 +51,11 @@ FALLBACK_BROWSERS = (
     "/usr/bin/chromium-browser",
     "/usr/bin/google-chrome",
 )
+
+# 只清理本插件自己生成的图片（见 `_new_path`）：
+# 文件名格式为 {前缀}-{YYYYmmdd-HHMMSS}-{毫秒后三位}.png，前缀来自 render(prefix=)。
+# 目录里其他来源的 .png 一律不动。
+_IMAGE_NAME_RE = re.compile(r"^(?:compact|detail|status)-\d{8}-\d{6}-\d{3}\.png$")
 
 _FONT_STACK = (
     '-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", '
@@ -288,7 +294,7 @@ def build_compact_html(snapshot: dict[str, Any]) -> str:
                 f"下载 {human_rate(network.get('download_rate', 0.0))}",
             ),
             _row("运行进程", f"{processes.get('processes', 0)}个"),
-            _row("网络连接", f"{connections.get('listen', 0)}个"),
+            _row("监听端口", f"{connections.get('listen', 0)}个"),
             _row("数据范围", (snapshot.get("scope") or {}).get("label", "未知")),
             _row("开机时长", format_uptime_dhms(snapshot.get("uptime", 0.0))),
         ]
@@ -523,7 +529,7 @@ def build_detail_html(
             f'<div class="rows">{"".join(rows)}</div></div>'
         )
     if sections.get("disk", True):
-        mounts = tuple(dict.fromkeys((disk_path, "/", "/data")))
+        mounts = tuple(dict.fromkeys((disk_path, *DEFAULT_PARTITION_MOUNTS)))
         rows = _disk_rows(
             snapshot, mounts=mounts, max_partitions=max(1, max_partitions)
         )
@@ -553,8 +559,9 @@ def build_detail_html(
 class ImageRenderer:
     """懒启动、复用单个 Chromium 的图片渲染器。
 
-    * `render()` 返回图片路径；任何失败返回 None，并把原因写进 `last_error`。
+    * `render()` 返回 ``(路径, 错误信息)``；失败时路径为 None，错误在锁内算好。
     * 渲染串行执行（一把锁），避免并发起多个页面把内存打满。
+    * `close()` 之后本实例不再可用（幂等，可重复调用）。
     """
 
     def __init__(self, out_dir: str):
@@ -567,6 +574,7 @@ class ImageRenderer:
         self._retry_after = 0.0
         self._last_used = 0.0
         self._idle_task: asyncio.Task | None = None
+        self._closed = False  # close() 置位后，任何 render() 都立即失败
 
     # ---------------------------------------------------------------- 内部
     def _browser_available(self) -> bool:
@@ -586,16 +594,21 @@ class ImageRenderer:
         self._browser = None
 
     def _schedule_idle_close(self) -> None:
+        if self._closed:
+            return
         if self._idle_task is not None and not self._idle_task.done():
             self._idle_task.cancel()
         self._idle_task = asyncio.create_task(self._idle_close_loop())
 
     async def _idle_close_loop(self) -> None:
         try:
-            while self._browser_available():
-                await asyncio.sleep(IDLE_TIMEOUT)
+            while self._browser_available() and not self._closed:
+                # 每轮按“距上次使用还剩多久”计算休眠时间：最后一次使用后
+                # 约 IDLE_TIMEOUT 就真正关闭，而不是每轮都睡满导致拖到 5-10 分钟。
+                remaining = IDLE_TIMEOUT - (time.monotonic() - self._last_used)
+                await asyncio.sleep(max(0.5, remaining))
                 async with self._lock:
-                    if not self._browser_available():
+                    if not self._browser_available() or self._closed:
                         return
                     if time.monotonic() - self._last_used >= IDLE_TIMEOUT:
                         await self._close_browser()
@@ -606,6 +619,8 @@ class ImageRenderer:
 
     async def _ensure_browser(self):
         """在锁内调用；返回可用的 Browser，崩溃后允许自动重建。"""
+        if self._closed:
+            raise RuntimeError("渲染器已关闭")
         if self._browser_available():
             return self._browser
         await self._close_browser()
@@ -620,27 +635,34 @@ class ImageRenderer:
             self._retry_after = time.monotonic() + LAUNCH_RETRY_COOLDOWN
             raise RuntimeError(f"未安装 playwright（{type(exc).__name__}: {exc}）") from exc
 
-        self._playwright = await async_playwright().start()
-        first_exc: Exception | None = None
-        executables = (None, *(path for path in FALLBACK_BROWSERS if os.path.exists(path)))
-        for executable in executables:
-            for args in (SAFE_LAUNCH_ARGS, LAUNCH_ARGS):
-                try:
-                    kwargs = {"headless": True, "args": args}
-                    if executable:
-                        kwargs["executable_path"] = executable
-                    self._browser = await self._playwright.chromium.launch(**kwargs)
-                    self._last_used = time.monotonic()
-                    self._schedule_idle_close()
-                    return self._browser
-                except Exception as exc:  # noqa: BLE001 - 尝试下一组启动参数
-                    first_exc = exc
-                    await self._close_browser()
+        try:
+            self._playwright = await async_playwright().start()
+            first_exc: Exception | None = None
+            executables = (None, *(path for path in FALLBACK_BROWSERS if os.path.exists(path)))
+            for executable in executables:
+                for args in (SAFE_LAUNCH_ARGS, LAUNCH_ARGS):
+                    try:
+                        kwargs = {"headless": True, "args": args}
+                        if executable:
+                            kwargs["executable_path"] = executable
+                        self._browser = await self._playwright.chromium.launch(**kwargs)
+                        self._last_used = time.monotonic()
+                        self._schedule_idle_close()
+                        return self._browser
+                    except Exception as exc:  # noqa: BLE001 - 尝试下一组启动参数
+                        first_exc = exc
+                        await self._close_browser()
 
-        self._launch_failed = True
-        self._retry_after = time.monotonic() + LAUNCH_RETRY_COOLDOWN
-        await self._shutdown_playwright()
-        raise RuntimeError(f"启动 Chromium 失败（{first_exc}）") from first_exc
+            self._launch_failed = True
+            self._retry_after = time.monotonic() + LAUNCH_RETRY_COOLDOWN
+            raise RuntimeError(f"启动 Chromium 失败（{first_exc}）") from first_exc
+        finally:
+            # 整个启动过程都在这个 try 里：失败、超时被 wait_for 取消、或被
+            # 外部取消时，都尽力回收半启动的浏览器 / playwright，
+            # 避免 Chromium 变成孤儿进程（否则最长可空闲存活约 10 分钟）。
+            if not self._browser_available():
+                await self._close_browser()
+                await self._shutdown_playwright()
 
     async def _shutdown_playwright(self) -> None:
         if self._playwright is not None:
@@ -658,12 +680,12 @@ class ImageRenderer:
         )
 
     def _prune(self) -> None:
-        """删除过期图片，并限制总张数。"""
+        """删除过期图片，并限制总张数（只清理本插件生成的文件）。"""
         try:
             files = [
                 os.path.join(self.out_dir, name)
                 for name in os.listdir(self.out_dir)
-                if name.endswith(".png")
+                if _IMAGE_NAME_RE.match(name)
             ]
         except OSError:
             return
@@ -683,22 +705,42 @@ class ImageRenderer:
                 keep.append(path)
 
     # ---------------------------------------------------------------- 对外
-    async def render(self, html_text: str, *, prefix: str = "status") -> str | None:
-        """把 HTML 渲染成 PNG，返回路径；失败返回 None。"""
-        self.last_error = None
+    async def render(
+        self, html_text: str, *, prefix: str = "status"
+    ) -> tuple[str | None, str | None]:
+        """把 HTML 渲染成 PNG。
+
+        返回 ``(路径, 错误信息)``：成功为 ``(路径, None)``，失败为 ``(None, 错误)``。
+        错误在持锁期间计算并返回，调用方应使用返回值；`last_error` 仅为
+        向后兼容继续维护。
+        """
+        if self._closed:
+            self.last_error = "渲染器已关闭"
+            return None, self.last_error
         async with self._lock:
+            if self._closed:
+                self.last_error = "渲染器已关闭"
+                return None, self.last_error
+            self.last_error = None
+
             try:
                 browser = await asyncio.wait_for(
                     self._ensure_browser(), timeout=LAUNCH_TIMEOUT
                 )
+            except asyncio.TimeoutError:
+                # wait_for 超时会取消启动协程；_ensure_browser 的 finally 已做
+                # 一轮回收，这里再尽力兜底一次（两者都幂等）。
+                self._launch_failed = True
+                self._retry_after = time.monotonic() + LAUNCH_RETRY_COOLDOWN
+                await self._close_browser()
+                await self._shutdown_playwright()
+                self.last_error = f"启动浏览器超时（>{LAUNCH_TIMEOUT:.0f}s）"
+                return None, self.last_error
             except Exception as exc:  # noqa: BLE001
+                # 注意：CancelledError 不在此列；启动期间被取消的回收
+                # 由 _ensure_browser 的 finally 负责。
                 self.last_error = str(exc)
-                if isinstance(exc, asyncio.TimeoutError):
-                    self._launch_failed = True
-                    self._retry_after = time.monotonic() + LAUNCH_RETRY_COOLDOWN
-                    await self._close_browser()
-                    await self._shutdown_playwright()
-                return None
+                return None, self.last_error
 
             self._last_used = time.monotonic()
             context = None
@@ -709,19 +751,23 @@ class ImageRenderer:
                 )
                 page = await context.new_page()
                 page.set_default_timeout(RENDER_TIMEOUT * 1000)
-                await page.set_content(html_text, wait_until="load")
+                await asyncio.wait_for(
+                    page.set_content(html_text, wait_until="load"),
+                    timeout=RENDER_TIMEOUT,
+                )
                 path = self._new_path(prefix)
                 await asyncio.wait_for(
                     page.screenshot(path=path, full_page=True), timeout=RENDER_TIMEOUT
                 )
-                self._prune()
-                return path
+                # 文件清理放到线程池，避免同步 listdir/remove 卡住事件循环
+                await asyncio.to_thread(self._prune)
+                return path, None
             except Exception as exc:  # noqa: BLE001 - 渲染失败交由调用方回退
                 self.last_error = f"{type(exc).__name__}: {exc}"
                 if not self._browser_available():
                     await self._close_browser()
                     await self._shutdown_playwright()
-                return None
+                return None, self.last_error
             finally:
                 if context is not None:
                     try:
@@ -730,10 +776,18 @@ class ImageRenderer:
                         pass
 
     async def close(self) -> None:
-        """插件卸载 / 重载时释放浏览器。"""
-        if self._idle_task is not None:
-            self._idle_task.cancel()
-            self._idle_task = None
+        """插件卸载 / 重载时释放浏览器。可安全重复调用。"""
+        # 先置位：正在等锁的 render() / _ensure_browser() 会立刻失败，
+        # 不会再拉起新的 Chromium。
+        self._closed = True
+        task = self._idle_task
+        self._idle_task = None
+        if task is not None:
+            task.cancel()
+            try:
+                await asyncio.wait((task,))
+            except Exception:  # noqa: BLE001 - 等待失败不应阻塞卸载
+                pass
         async with self._lock:
             await self._close_browser()
             await self._shutdown_playwright()

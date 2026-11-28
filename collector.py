@@ -22,6 +22,11 @@ import subprocess
 import time
 from typing import Any, Callable
 
+try:  # fcntl 仅 Linux 提供；非 Linux 平台导入本模块时不应失败
+    import fcntl  # type: ignore[import-not-found]
+except ImportError:  # pragma: no cover - 非 Linux 环境
+    fcntl = None  # type: ignore[assignment]
+
 logger = logging.getLogger("astrbot")
 
 BYTE_UNITS = ("B", "KiB", "MiB", "GiB", "TiB", "PiB")
@@ -51,6 +56,15 @@ EXCLUDED_FS = {
     "efivarfs", "overlay", "fuse.gvfsd-fuse", "fuse.portal", "rpc_pipefs",
     "nfsd", "selinuxfs",
 }
+# 网络 / 分布式文件系统：服务端无响应时 statvfs 可能永久阻塞（D 状态），
+# 若在持有全局快照锁时发生会卡死所有命令，因此这些挂载只按 /proc/mounts
+# 信息上报（容量字段为 0），绝不调用 statvfs。
+NETWORK_FS = {
+    "nfs", "nfs4", "cifs", "smb3", "smbfs", "afs", "9p",
+    "glusterfs", "ceph", "cephfs", "sshfs", "lustre",
+    "davfs2", "webdav",
+}
+NETWORK_FS_PREFIX = "fuse."  # fuse.sshfs / fuse.rclone 等 FUSE 网络挂载
 # 这些挂载点属于 snap / docker 内部，不是用户可管理的分区
 EXCLUDED_MOUNT_PREFIXES = ("/snap", "/var/lib/docker/rootfs", "/var/lib/kubelet")
 # loop / 光驱 / 内存盘设备
@@ -59,6 +73,8 @@ EXCLUDED_DEVICE_RE = re.compile(r"^/dev/(loop|ram|sr|fd|zram|nbd)")
 VIRTUAL_IFACE_PREFIXES = ("veth", "docker", "br-", "virbr", "tun", "tap", "vmnet", "lo")
 # 整盘设备名（含分区时会被排除），用于磁盘 IO 统计
 WHOLE_DISK_RE = re.compile(r"^(sd[a-z]+|vd[a-z]+|xvd[a-z]+|hd[a-z]+|nvme\d+n\d+|mmcblk\d+)$")
+# 主机只有这类虚拟 / 聚合设备（无物理整盘）时的磁盘 IO 回退统计对象
+VIRTUAL_DISK_RE = re.compile(r"^(dm-\d+|md\d+|rbd\d+)$")
 
 
 # --------------------------------------------------------------------------- #
@@ -105,10 +121,6 @@ def format_uptime_dhms(seconds: float) -> str:
     return f"{days}天{hours:02d}小时{minutes:02d}分钟{secs:02d}秒"
 
 
-def format_percent(value: float) -> str:
-    return f"{value:.0f}%"
-
-
 def read_text(path: str) -> str:
     with open(path, encoding="utf-8", errors="replace") as handle:
         return handle.read()
@@ -127,8 +139,19 @@ def read_int(path: str) -> int | None:
         return None
 
 
-def run_command(command: list[str], timeout: float = 3.0) -> str | None:
-    """执行外部命令；命令不存在 / 超时 / 非零退出时返回 None。"""
+def run_command(
+    command: list[str],
+    timeout: float = 3.0,
+    errors: _Errors | None = None,
+    label: str = "",
+) -> str | None:
+    """执行外部命令；失败时返回 None（不抛异常）。
+
+    命令不存在视为“功能不可用”，直接返回 None；命令存在但执行失败
+    （超时 / 非零退出 / 系统错误）时同样返回 None，但传入 ``errors``
+    会把原因记录下来，便于在报告的采集错误中暴露。
+    """
+    name = label or command[0]
     binary = shutil.which(command[0])
     if not binary:
         return None
@@ -144,11 +167,14 @@ def run_command(command: list[str], timeout: float = 3.0) -> str | None:
         )
     except (OSError, subprocess.SubprocessError) as exc:
         logger.debug("外部命令失败 %r: %s", command, exc)
+        if errors is not None:
+            errors.items.append(f"{name}: {exc}")
         return None
     if completed.returncode != 0:
-        logger.debug(
-            "外部命令返回非零 %r: %s", command, (completed.stderr or "").strip()[:200]
-        )
+        detail = (completed.stderr or "").strip()[:200]
+        logger.debug("外部命令返回非零 %r: %s", command, detail)
+        if errors is not None:
+            errors.items.append(f"{name}: 退出码 {completed.returncode} {detail}".rstrip())
         return None
     output = (completed.stdout or "").strip()
     return output or None
@@ -333,7 +359,16 @@ def compute_cpu_usage(
     if not before or not after:
         return 0.0, []
     total = ratio(before[0], after[0])
-    per_core = [ratio(old, new) for old, new in zip(before[1:], after[1:])]
+    # CPU 热插拔可能导致两次采样的核心数不同：按索引对齐，只计算共有部分；
+    # 这不是致命错误（也无需记入 errors），避免 zip 静默截断带来的困惑。
+    if len(before) != len(after):
+        logger.debug(
+            "CPU 核心数在采样间变化: %d -> %d，按索引对齐计算",
+            len(before),
+            len(after),
+        )
+    shared = min(len(before), len(after))
+    per_core = [ratio(before[index], after[index]) for index in range(1, shared)]
     return total, per_core
 
 
@@ -402,10 +437,26 @@ def statvfs_usage(path: str) -> tuple[float, int, int, int]:
     return percent, total, used, avail
 
 
+def decode_mount_field(value: str) -> str:
+    """解码 /proc/mounts 中的内核八进制转义（如 040=空格、011=制表符、012=换行、134=反斜杠）。"""
+    return re.sub(r"\\([0-7]{3})", lambda match: chr(int(match.group(1), 8)), value)
+
+
+def sanitize_field(value: str, limit: int = 200) -> str:
+    """清理挂载点 / 设备名中的控制字符与换行，避免破坏文本报告格式。"""
+    cleaned = "".join(char if char.isprintable() else "?" for char in str(value))
+    return cleaned.strip()[:limit]
+
+
 def collect_partitions(disk_path: str = "/") -> list[dict[str, Any]]:
-    """真实磁盘分区列表（过滤伪文件系统与 docker/snap 内部挂载）。"""
+    """真实磁盘分区列表（过滤伪文件系统与 docker/snap 内部挂载）。
+
+    网络 / 分布式文件系统（``NETWORK_FS`` 与 ``fuse.*``）的 statvfs 可能
+    永久阻塞（D 状态），因此只按 /proc/mounts 信息上报，容量字段填 0。
+    """
     partitions: list[dict[str, Any]] = []
     seen: set[str] = set()
+    mount_devs: dict[str, int] = {}
     try:
         mounts = read_text(PROC_MOUNTS).splitlines()
     except OSError:
@@ -415,22 +466,43 @@ def collect_partitions(disk_path: str = "/") -> list[dict[str, Any]]:
         fields = line.split()
         if len(fields) < 3:
             continue
-        device = fields[0].replace("\\040", " ")
-        mountpoint = fields[1].replace("\\040", " ")
+        device = sanitize_field(decode_mount_field(fields[0]))
+        mountpoint = sanitize_field(decode_mount_field(fields[1]))
         fstype = fields[2]
         if fstype in EXCLUDED_FS:
             continue
-        if not device.startswith("/dev/") or EXCLUDED_DEVICE_RE.match(device):
+        network_fs = fstype in NETWORK_FS or fstype.startswith(NETWORK_FS_PREFIX)
+        if not network_fs and (
+            not device.startswith("/dev/") or EXCLUDED_DEVICE_RE.match(device)
+        ):
             continue
         if mountpoint.startswith(EXCLUDED_MOUNT_PREFIXES):
             continue
         if device in seen:
             continue
         seen.add(device)
+        if network_fs:
+            # 网络挂载不调用 statvfs（可能 D 状态死锁），只保留 /proc/mounts 信息
+            partitions.append(
+                {
+                    "device": device,
+                    "mountpoint": mountpoint,
+                    "fstype": fstype,
+                    "percent": 0.0,
+                    "total": 0,
+                    "used": 0,
+                    "avail": 0,
+                }
+            )
+            continue
         try:
             percent, total, used, avail = statvfs_usage(mountpoint)
         except OSError:
             continue
+        try:
+            mount_devs[mountpoint] = os.stat(mountpoint).st_dev
+        except OSError:
+            pass
         partitions.append(
             {
                 "device": device,
@@ -444,42 +516,66 @@ def collect_partitions(disk_path: str = "/") -> list[dict[str, Any]]:
         )
 
     partitions.sort(key=lambda item: item["mountpoint"] != "/")
-    # 配置的统计路径若不在列表中（例如自定义目录），单独补一项
+    # 配置的统计路径若不在列表中（例如自定义目录），单独补一项；
+    # 但若它与已有分区同属一个文件系统（st_dev 相同，如 /var 与根分区），
+    # 视为同一分区不再追加，避免 /var 与 / 的容量重复累加。
     if disk_path and not any(item["mountpoint"] == disk_path for item in partitions):
+        path_dev: int | None = None
         try:
-            percent, total, used, avail = statvfs_usage(disk_path)
-            partitions.append(
-                {
-                    "device": disk_path,
-                    "mountpoint": disk_path,
-                    "fstype": "",
-                    "percent": percent,
-                    "total": total,
-                    "used": used,
-                    "avail": avail,
-                }
-            )
+            path_dev = os.stat(disk_path).st_dev
         except OSError:
             pass
+        if path_dev is None or not any(dev == path_dev for dev in mount_devs.values()):
+            try:
+                percent, total, used, avail = statvfs_usage(disk_path)
+                partitions.append(
+                    {
+                        "device": sanitize_field(disk_path),
+                        "mountpoint": sanitize_field(disk_path),
+                        "fstype": "",
+                        "percent": percent,
+                        "total": total,
+                        "used": used,
+                        "avail": avail,
+                    }
+                )
+            except OSError:
+                pass
     return partitions
 
 
 def read_disk_io() -> tuple[int, int]:
-    """整盘累计读写字节数（不含分区条目，避免重复计数）。"""
+    """整盘累计读写字节数（不含分区条目，避免重复计数）。
+
+    没有匹配 WHOLE_DISK_RE 的物理整盘时，回退统计 dm-/md/rbd 这类
+    聚合 / 虚拟设备，避免这类主机的磁盘 IO 恒为 0。
+    """
     read_bytes = write_bytes = 0
+    fallback_read = fallback_write = 0
+    matched = False
     for line in read_text(PROC_DISKSTATS).splitlines():
         fields = line.split()
         if len(fields) < 10:
             continue
         name = fields[2]
-        if not WHOLE_DISK_RE.match(name):
+        whole = WHOLE_DISK_RE.match(name)
+        if not whole and not VIRTUAL_DISK_RE.match(name):
             continue
         try:
-            read_bytes += int(fields[5]) * SECTOR_SIZE
-            write_bytes += int(fields[9]) * SECTOR_SIZE
+            read_val = int(fields[5]) * SECTOR_SIZE
+            write_val = int(fields[9]) * SECTOR_SIZE
         except ValueError:
             continue
-    return read_bytes, write_bytes
+        if whole:
+            matched = True
+            read_bytes += read_val
+            write_bytes += write_val
+        else:
+            fallback_read += read_val
+            fallback_write += write_val
+    if matched:
+        return read_bytes, write_bytes
+    return fallback_read, fallback_write
 
 
 # --------------------------------------------------------------------------- #
@@ -488,6 +584,40 @@ def read_disk_io() -> tuple[int, int]:
 def is_virtual_interface(name: str) -> bool:
     """网卡名是否属于容器 / 虚拟化产生的虚拟网卡（含回环）。"""
     return name.startswith(VIRTUAL_IFACE_PREFIXES)
+
+
+def read_net_iface_counters(
+    interface: str = "", include_virtual: bool = False
+) -> dict[str, tuple[int, int]]:
+    """每块网卡的 (发送, 接收) 累计字节，过滤口径与 ``read_net_counters`` 一致。
+
+    只有显式配置 interface 时才会统计 lo；未配置时始终排除回环网卡，
+    避免 network_interface="lo" 因提前跳过而永远得到 0。
+    """
+    result: dict[str, tuple[int, int]] = {}
+    try:
+        lines = read_text(PROC_NET_DEV).splitlines()[2:]
+    except OSError:
+        return result
+    for line in lines:
+        name, _, rest = line.partition(":")
+        name = name.strip()
+        if not name:
+            continue
+        if interface:
+            if name != interface:
+                continue
+        else:
+            if name == "lo":
+                continue
+            if not include_virtual and is_virtual_interface(name):
+                continue
+        fields = rest.split()
+        try:
+            result[name] = (int(fields[8]), int(fields[0]))
+        except (IndexError, ValueError):
+            continue
+    return result
 
 
 def read_net_counters(
@@ -499,31 +629,22 @@ def read_net_counters(
     include_virtual=True 时连虚拟网卡一起汇总。
     """
     sent = received = 0
-    for line in read_text(PROC_NET_DEV).splitlines()[2:]:
-        name, _, rest = line.partition(":")
-        name = name.strip()
-        if not name or name == "lo":
-            continue
-        if interface:
-            if name != interface:
-                continue
-        elif not include_virtual and is_virtual_interface(name):
-            continue
-        fields = rest.split()
-        try:
-            received += int(fields[0])
-            sent += int(fields[8])
-        except (IndexError, ValueError):
-            continue
+    for iface_sent, iface_recv in read_net_iface_counters(
+        interface, include_virtual
+    ).values():
+        sent += iface_sent
+        received += iface_recv
     return sent, received
 
 
 def _ipv4_of(ifname: str) -> str:
     """通过 ioctl 读取网卡 IPv4 地址（无 ip 命令依赖）。"""
+    if fcntl is None:
+        return ""
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
         packed = struct.pack("256s", ifname[:15].encode("utf-8"))
-        result = socket.inet_ntoa(__import__("fcntl").ioctl(sock.fileno(), 0x8915, packed)[20:24])
+        result = socket.inet_ntoa(fcntl.ioctl(sock.fileno(), 0x8915, packed)[20:24])
         return result
     except OSError:
         return ""
@@ -538,6 +659,9 @@ def collect_net_interfaces(
 
     未显式指定 interface 时默认排除 lo 与 docker/veth 等虚拟网卡，
     include_virtual=True 时一并列出（与 ``read_net_counters`` 口径一致）。
+
+    注：采集热路径目前不再调用本函数（network.interfaces 未被任何渲染器
+    展示），保留供调试与后续接入。
     """
     items: list[dict[str, Any]] = []
     # 先从 /proc/net/dev 取累计流量
@@ -557,13 +681,16 @@ def collect_net_interfaces(
         pass
 
     for name, (received, sent) in counters.items():
-        if name == "lo":
-            continue
         if interface:
+            # 显式指定网卡时不跳过 lo（network_interface="lo" 应当可用）
             if name != interface:
                 continue
-        elif not include_virtual and is_virtual_interface(name):
-            continue
+        else:
+            # 未显式指定时才跳过回环网卡
+            if name == "lo":
+                continue
+            if not include_virtual and is_virtual_interface(name):
+                continue
         state = ""
         mac = ""
         try:
@@ -765,7 +892,7 @@ def collect_temperature() -> dict[str, Any] | None:
     }
 
 
-def collect_gpu() -> list[dict[str, Any]] | None:
+def collect_gpu(errors: _Errors | None = None) -> list[dict[str, Any]] | None:
     """NVIDIA GPU（需要 nvidia-smi）。"""
     output = run_command(
         [
@@ -774,6 +901,8 @@ def collect_gpu() -> list[dict[str, Any]] | None:
             "--format=csv,noheader,nounits",
         ],
         timeout=3.0,
+        errors=errors,
+        label="nvidia-smi",
     )
     if not output:
         return None
@@ -797,11 +926,15 @@ def collect_gpu() -> list[dict[str, Any]] | None:
     return gpus or None
 
 
-def collect_containers(timeout: float = 4.0) -> dict[str, Any] | None:
+def collect_containers(
+    timeout: float = 4.0, errors: _Errors | None = None
+) -> dict[str, Any] | None:
     """Docker 容器概览（需要 docker CLI 与访问权限）。"""
     output = run_command(
         ["docker", "ps", "-a", "--format", "{{.Names}}\t{{.State}}\t{{.Image}}"],
         timeout=timeout,
+        errors=errors,
+        label="docker",
     )
     if output is None:
         return None
@@ -866,6 +999,14 @@ def _probe_dynamic(
         "网络采样", read_net_counters, (0, 0), interface, include_virtual=include_virtual
     )
     disk_io = errors.call("磁盘 IO 采样", read_disk_io, (0, 0))
+    # 按网卡的累计值用于跨样本对齐计算速率（网卡增减时避免总量跳变）
+    net_ifaces = errors.call(
+        "网络采样(按网卡)",
+        read_net_iface_counters,
+        {},
+        interface,
+        include_virtual=include_virtual,
+    )
     sampled_at = time.monotonic()
 
     processes: dict[int, dict[str, Any]] = {}
@@ -877,6 +1018,7 @@ def _probe_dynamic(
     return {
         "cpu_times": cpu_times,
         "net": net,
+        "net_ifaces": net_ifaces,
         "disk_io": disk_io,
         "processes": processes,
         "sampled_at": sampled_at,
@@ -885,39 +1027,76 @@ def _probe_dynamic(
     }
 
 
+# 不变量静态信息的进程级缓存：os-release / DMI / cpuinfo 等每次快照重读
+# 浪费较大，且在进程生命周期内不会变化，按 TTL 复用（monotonic 时间戳）。
+STATIC_CACHE_TTL = 30.0
+CONNECTIONS_CACHE_TTL = 5.0
+_static_cache: dict[str, tuple[float, Any]] = {}
+
+
+def _cached_static(
+    key: str, factory: Callable[[], Any], ttl: float = STATIC_CACHE_TTL
+) -> Any:
+    """按 key 缓存 ``factory`` 的结果；字典返回浅拷贝，避免调用方污染缓存。"""
+    now = time.monotonic()
+    hit = _static_cache.get(key)
+    if hit is not None and now - hit[0] < ttl:
+        value = hit[1]
+    else:
+        value = factory()
+        _static_cache[key] = (now, value)
+    return dict(value) if isinstance(value, dict) else value
+
+
 def _collect_static(
     errors: _Errors,
     *,
     deep: bool,
     extended_metrics: bool,
     disk_path: str,
-    interface: str,
-    include_virtual_interfaces: bool,
 ) -> dict[str, Any]:
-    """所有与双次采样无关的采集，统一在单个工作线程内完成。"""
+    """所有与双次采样无关的采集，统一在单个工作线程内完成。
+
+    不变量项（系统信息 / DMI / CPU 型号 / 数据范围）走进程级 TTL 缓存；
+    /proc/mounts 的 statvfs 保持每份快照重新读取，网络连接给 5s 短缓存。
+    """
     static: dict[str, Any] = {}
-    static["host"] = errors.call("系统信息", collect_host, {})
-    static["scope"] = collect_scope(static["host"])
-    static["cpu_static"] = errors.call("CPU 型号", collect_cpu_static, {})
+    static["host"] = errors.call("系统信息", _cached_static, {}, "host", collect_host)
+    static["scope"] = errors.call(
+        "数据范围",
+        _cached_static,
+        {"mode": "unknown", "label": "未知"},
+        "scope",
+        lambda: collect_scope(static["host"]),
+    )
+    static["cpu_static"] = errors.call(
+        "CPU 型号", _cached_static, {}, "cpu_static", collect_cpu_static
+    )
     static["memory"] = errors.call("内存", collect_memory, {"memory": {}, "swap": {}})
     static["load"] = errors.call("负载", collect_load, {"load1": 0.0, "load5": 0.0, "load15": 0.0})
     static["uptime"] = errors.call("运行时长", collect_uptime, (0.0, 0.0))
     static["partitions"] = errors.call("磁盘分区", collect_partitions, [], disk_path)
-    static["connections"] = errors.call("网络连接", collect_connections, {})
-    static["interfaces"] = errors.call(
-        "网卡",
-        collect_net_interfaces,
-        [],
-        interface,
-        include_virtual=include_virtual_interfaces,
+    static["connections"] = errors.call(
+        "网络连接",
+        _cached_static,
+        {},
+        "connections",
+        collect_connections,
+        CONNECTIONS_CACHE_TTL,
     )
+    # 注：network.interfaces 未被任何渲染器展示，采集热路径不再收集网卡列表
+    # （collect_net_interfaces 仍保留，供调试与后续接入）。
     collect_extended = deep and extended_metrics
     static["temperature"] = (
         errors.call("温度", collect_temperature, None) if collect_extended else None
     )
-    static["gpu"] = errors.call("GPU", collect_gpu, None) if collect_extended else None
+    static["gpu"] = (
+        errors.call("GPU", collect_gpu, None, errors=errors) if collect_extended else None
+    )
     static["containers"] = (
-        errors.call("容器", collect_containers, None) if collect_extended else None
+        errors.call("容器", collect_containers, None, errors=errors)
+        if collect_extended
+        else None
     )
     static["battery"] = (
         errors.call("电池", collect_battery, None) if collect_extended else None
@@ -959,20 +1138,28 @@ async def collect_snapshot(
             deep=include_deep,
             extended_metrics=extended_metrics,
             disk_path=disk_path,
-            interface=interface,
-            include_virtual_interfaces=include_virtual_interfaces,
         )
     )
 
-    before = await asyncio.to_thread(
-        _probe_dynamic, interface, include_virtual_interfaces, include_process_details
-    )
-    await asyncio.sleep(interval)
-    after = await asyncio.to_thread(
-        _probe_dynamic, interface, include_virtual_interfaces, include_process_details
-    )
+    try:
+        before = await asyncio.to_thread(
+            _probe_dynamic, interface, include_virtual_interfaces, include_process_details
+        )
+        await asyncio.sleep(interval)
+        after = await asyncio.to_thread(
+            _probe_dynamic, interface, include_virtual_interfaces, include_process_details
+        )
+        static = await static_task
+    finally:
+        # 探针阶段抛异常时也要等待或取消 static_task，避免孤儿任务与
+        # "exception never retrieved" 告警。
+        if not static_task.done():
+            static_task.cancel()
+        try:
+            await static_task
+        except (asyncio.CancelledError, Exception):
+            pass
 
-    static = await static_task
     for item in [*before.get("errors", []), *after.get("errors", [])]:
         if item not in errors.items:
             errors.items.append(item)
@@ -994,18 +1181,46 @@ async def collect_snapshot(
 
     net_sent, net_recv = after["net"]
     prev_sent, prev_recv = before["net"]
-    upload_rate = max(net_sent - prev_sent, 0) / elapsed
-    download_rate = max(net_recv - prev_recv, 0) / elapsed
+    # 优先按网卡逐块求差再求和，只统计两次采样都存在的网卡，
+    # 避免 include_virtual 口径变化或网卡增减造成速率跳变。
+    before_ifaces = before.get("net_ifaces") or {}
+    after_ifaces = after.get("net_ifaces") or {}
+    common = [name for name in after_ifaces if name in before_ifaces]
+    if before_ifaces and after_ifaces and common:
+        upload_delta = 0
+        download_delta = 0
+        for name in common:
+            sent_delta = after_ifaces[name][0] - before_ifaces[name][0]
+            recv_delta = after_ifaces[name][1] - before_ifaces[name][1]
+            if sent_delta < 0 or recv_delta < 0:
+                errors.items.append(f"网络计数器回退（网卡 {name} 重置），速率按 0 计")
+            upload_delta += max(sent_delta, 0)
+            download_delta += max(recv_delta, 0)
+    else:
+        if net_sent < prev_sent or net_recv < prev_recv:
+            errors.items.append("网络计数器回退（接口重置），速率按 0 计")
+        upload_delta = max(net_sent - prev_sent, 0)
+        download_delta = max(net_recv - prev_recv, 0)
+    upload_rate = upload_delta / elapsed
+    download_rate = download_delta / elapsed
 
     disk_read, disk_write = after["disk_io"]
     prev_read, prev_write = before["disk_io"]
+    if disk_read < prev_read or disk_write < prev_write:
+        errors.items.append("磁盘 IO 计数器回退（设备重置），速率按 0 计")
+    disk_read_rate = max(disk_read - prev_read, 0) / elapsed
+    disk_write_rate = max(disk_write - prev_write, 0) / elapsed
 
     process_info: dict[str, Any] = {}
     if process_mode == "count":
-        process_info = {"processes": count_processes(), "threads": 0, "top": []}
+        # /proc 扫描放到工作线程，避免阻塞事件循环
+        process_count = await asyncio.to_thread(count_processes)
+        process_info = {"processes": process_count, "threads": 0, "top": []}
     elif process_mode == "details":
         process_info = process_summary(after["processes"])
-        process_info["top"] = top_processes(
+        # pwd.getpwuid 可能在 NSS/LDAP 上阻塞，整个进程排行计算放进工作线程
+        process_info["top"] = await asyncio.to_thread(
+            top_processes,
             before["processes"],
             after["processes"],
             process_elapsed,
@@ -1037,15 +1252,14 @@ async def collect_snapshot(
         "disk_io": {
             "total_read": disk_read,
             "total_write": disk_write,
-            "read_rate": max(disk_read - prev_read, 0) / elapsed,
-            "write_rate": max(disk_write - prev_write, 0) / elapsed,
+            "read_rate": disk_read_rate,
+            "write_rate": disk_write_rate,
         },
         "network": {
             "sent": net_sent,
             "received": net_recv,
             "upload_rate": upload_rate,
             "download_rate": download_rate,
-            "interfaces": static["interfaces"],
         },
         "connections": static["connections"],
         "processes": process_info,

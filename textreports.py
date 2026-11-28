@@ -35,6 +35,18 @@ def os_version(snapshot: dict[str, Any]) -> str:
     return pretty or "Linux"
 
 
+def snapshot_time(snapshot: dict[str, Any]) -> str:
+    """数据时间：取快照的 collected_at（collector 中为 time.time() 时间戳）。
+
+    快照可能被缓存（最长约 30s），用渲染时刻冒充数据时间会误导读者；
+    collected_at 缺失时才回退到当前时间。
+    """
+    stamp = snapshot.get("collected_at")
+    if isinstance(stamp, (int, float)) and stamp > 0:
+        return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(stamp))
+    return time.strftime("%Y-%m-%d %H:%M:%S")
+
+
 def storage_totals(snapshot: dict[str, Any]) -> tuple[float, float, float, float]:
     """把所有真实分区的容量累加起来：返回 (使用率, 已用, 剩余, 总计)。"""
     used = avail = total = 0.0
@@ -106,9 +118,9 @@ def build_compact_report(snapshot: dict[str, Any]) -> str:
         f"　下载 {human_rate(network.get('download_rate', 0.0))}"
     )
     lines.append(f"运行进程:{processes.get('processes', 0)}个")
-    lines.append(f"网络连接:{connections.get('listen', 0)}个")
+    lines.append(f"监听端口:{connections.get('listen', 0)}个")
     lines.append(f"数据范围:{(snapshot.get('scope') or {}).get('label', '未知')}")
-    lines.append(f"当前时间:{time.strftime('%Y-%m-%d %H:%M:%S')}")
+    lines.append(f"当前时间:{snapshot_time(snapshot)}")
     lines.append(f"开机时长:{format_uptime_dhms(snapshot.get('uptime', 0.0))}")
     return "\n".join(lines)
 
@@ -145,7 +157,7 @@ def _section_system(snapshot: dict[str, Any]) -> list[str]:
     if hardware:
         lines.append(f" 硬件:{hardware}")
     lines.append(f" 运行时长:{format_duration(snapshot.get('uptime', 0.0))}（开机于 {boot_text}）")
-    lines.append(f" 系统时间:{time.strftime('%Y-%m-%d %H:%M:%S')}")
+    lines.append(f" 系统时间:{snapshot_time(snapshot)}")
     return lines
 
 
@@ -185,14 +197,18 @@ def _section_resource(snapshot: dict[str, Any]) -> list[str]:
     return lines
 
 
-# 状态详情只展示这两个挂载点：根目录与挂载的数据盘
-DETAIL_PARTITION_MOUNTS = ("/", "/data")
+# 状态详情默认展示的挂载点：根目录与挂载的数据盘。
+# 规范常量定义在此处，renderer.py 通过 `from .textreports import
+# DEFAULT_PARTITION_MOUNTS` 复用，避免两处硬编码漂移。
+DEFAULT_PARTITION_MOUNTS = ("/", "/data")
+# 兼容旧名称
+DETAIL_PARTITION_MOUNTS = DEFAULT_PARTITION_MOUNTS
 
 
 def _section_disk(
     snapshot: dict[str, Any], max_partitions: int = 8, disk_path: str = "/"
 ) -> list[str]:
-    mounts = tuple(dict.fromkeys((disk_path, *DETAIL_PARTITION_MOUNTS)))
+    mounts = tuple(dict.fromkeys((disk_path, *DEFAULT_PARTITION_MOUNTS)))
     partitions = [
         item
         for item in (snapshot.get("partitions") or [])
