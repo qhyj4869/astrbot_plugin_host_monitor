@@ -1,8 +1,29 @@
-# 主机状态
+# 主机状态（屎山预警 ⚠️）
 
 ![version](https://img.shields.io/badge/version-v2.1.0-blue) ![AstrBot](https://img.shields.io/badge/AstrBot-%E2%89%A54.0.0-orange) ![license](https://img.shields.io/badge/license-MIT-green)
 
-查看运行 AstrBot 的 Linux 主机或容器状态。默认输出图片，也可切换为纯文本。
+> **🚨 警告：这是一个屎山插件，不要轻易使用。**
+>
+> 本插件由个人自用需求演化而来，代码是在一次次「能跑就行」的补丁上堆出来的。它能在作者的 Ubuntu 机器上侥幸工作，不代表能在你的环境里正常工作。请先读完下面这段再决定是否安装。
+
+## 为什么说它是屎山
+
+- **强绑定 Linux，且只认 Ubuntu/Debian 系**：大量假设直接来自 `/proc`、`/sys` 的字段格式和 Debian 的目录习惯，换发行版（尤其 Alpine、CentOS 老内核、非 x86 架构）大概率读到空值或异常。
+- **解析逻辑靠猜**：`/proc/stat`、`/proc/diskstats`、`/proc/net/*`、DMI 等文件没有稳定 ABI，内核或容器运行时一升级，字段就可能对不上，数字会莫名其妙变成 0 或负数。
+- **容器环境信息残缺**：在容器里只看得到容器自己的 cgroup 视角，内存、CPU、进程数都可能是「假」的，别拿它当宿主机监控用。
+- **采集有副作用**：会扫描 `/proc` 全量进程表、读取网络连接表、按配置执行 `nvidia-smi` / `docker` 等外部命令；在进程数或连接数上万的机器上，单次采集可能肉眼可见地卡顿。
+- **图片模式很重**：依赖 Playwright + Chromium，冷启动慢、内存占用高，浏览器进程管理一旦出问题会留下孤儿进程。默认还开着图片模式。
+- **测试只覆盖纯函数**：单测能跑通不代表真机没问题，`/proc` 解析相关的路径基本靠人肉验证。
+- **作者不承诺维护**：适合自用、折腾、答辩演示；不适合生产环境的正式监控方案。
+
+如果你需要的是一个长期稳定、可告警、可对接 Prometheus/Grafana 的监控，请直接用 node_exporter + 现成面板，别用这个。
+
+## 它到底能干什么
+
+查看运行 AstrBot 的 Linux 主机（或容器）的状态，支持图片和纯文本两种输出：
+
+- `/服务器状态`：常用信息概览
+- `/主机详情`：系统、磁盘、网络和进程详情
 
 <img src="docs/images/compact.png" alt="状态概览" width="620">
 
@@ -13,12 +34,9 @@
 
 </details>
 
-- `/服务器状态`：常用信息概览
-- `/主机详情`：系统、磁盘、网络和进程详情
-
 数据从本机 `/proc`、`/sys`、`/etc/os-release` 和 `os.statvfs` 读取，不访问外部接口。文本模式和采集逻辑只使用 Python 标准库；图片模式需要 Playwright + Chromium。
 
-当前版本：`v2.1.0`，要求 AstrBot ≥ 4.0.0。
+当前版本：`v2.1.0`，要求 AstrBot ≥ 4.0.0。**当前已知可用环境：Ubuntu 22.04/24.04 宿主机（KVM），其他环境未验证。**
 
 ## 指令
 
@@ -31,7 +49,7 @@
 
 ## 权限
 
-默认仅 AstrBot 管理员可用。
+默认仅 AstrBot 管理员可用。**不要轻易设成 `admin_only=false`**：这等于把主机的负载、内存、进程、连接数等内部信息暴露给所有能触发机器人的人。
 
 - `admin_only=true`：管理员和 `allowed_users` 中的用户可用。
 - `admin_only=false`：所有用户可用。
@@ -43,35 +61,36 @@
 
 包含系统版本、内核、负载、CPU、内存、SWAP、磁盘、流量、网络速率、进程数、网络连接数、运行环境和运行时长。
 
-几点说明：
+几点说明（也是几个坑）：
 
-- 负载是 1/5/15 分钟平均值除以逻辑核心数，不是 CPU 使用率。
+- 负载是 1/5/15 分钟平均值除以逻辑核心数，不是 CPU 使用率，别拿它当 CPU 占用看。
 - 磁盘空间按真实分区合计；配置的 `disk_path` 若属于已统计的文件系统不会重复计入。
-- 流量是网卡自系统启动以来的上传/下载总量。
-- 网络连接数为 TCP 与 UDP 连接总数。
-- NFS/CIFS/FUSE 等网络文件系统不读取容量，避免存储无响应时卡住状态采集。
+- 流量是网卡自系统启动以来的上传/下载总量，重启后归零。
+- 网络连接数为 TCP 与 UDP 连接总数，数值会随 TIME_WAIT 涨落，看起来「忽大忽小」是正常的。
+- NFS/CIFS/FUSE 等网络文件系统不读取容量（只登记挂载信息），因为服务端卡死时 `statvfs` 会把采集线程一起拖进 D 状态。
 - 概览只统计进程数量，不读取完整进程表。
+- 某些字段（如温度、GPU）在虚拟机里读不到属于正常现象，别当 bug 报。
 
 ## 状态详情
 
 包含系统信息、资源使用、磁盘分区、网络连接和进程排行。默认展示 `/`、`/data` 和配置的 `disk_path`。
 
-设置 `extended_metrics=true` 后，还会读取温度、NVIDIA GPU、Docker 容器和电池状态。该选项默认关闭，避免执行额外命令。
+设置 `extended_metrics=true` 后，还会读取温度、NVIDIA GPU、Docker 容器和电池状态。该选项默认关闭，因为会执行额外外部命令（`nvidia-smi`、`docker`），在没装这些工具的机器上会白白等待超时。
 
 ## 图片模式
 
-`render_mode=image` 时，用 Playwright 启动 Chromium，将状态渲染为图片。
+`render_mode=image` 时，用 Playwright 启动 Chromium，将状态渲染为图片。**这是最不稳定的部分**，也是内存占用的大头。
 
 - 图片保存在 `data/images/`。
 - 最多保留 40 张，超过 24 小时自动删除。
 - 浏览器空闲 5 分钟后关闭。
 - Playwright 未安装、启动失败或渲染超时时，自动改为发送文本。
 
-`render_mode=text` 不会加载 Playwright，也不会启动浏览器。
+`render_mode=text` 不会加载 Playwright，也不会启动浏览器。**内存紧张或经常重载插件时，强烈建议用文本模式。**
 
 ## 配置
 
-在 WebUI 插件配置页修改，**保存后必须在插件管理页重载插件（或重启 AstrBot）才会生效**；配置只在插件加载时读取一次。
+在 WebUI 插件配置页修改，**保存后必须在插件管理页重载插件（或重启 AstrBot）才会生效**；配置只在插件加载时读取一次，改了没生效不是 bug。
 
 | 配置 | 默认 | 说明 |
 | --- | --- | --- |
@@ -79,7 +98,7 @@
 | `network_interface` | 空 | 留空统计所有真实（非虚拟）网卡，也可指定网卡名（如 `eth0`、`ens3`） |
 | `cpu_sample_interval` | `0.5` | 采样间隔，范围 `0.1 ~ 5` 秒 |
 | `include_virtual_interfaces` | `false` | 是否统计虚拟网卡 |
-| `render_mode` | `image` | `image` 或 `text` |
+| `render_mode` | `image` | `image` 或 `text`；资源紧张请用 `text` |
 | `admin_only` | `true` | 是否仅管理员和授权用户可用 |
 | `allowed_users` | `[]` | 额外授权用户 ID |
 | `extended_metrics` | `false` | 温度、GPU、Docker、电池等扩展信息 |
@@ -99,11 +118,11 @@
 | 文件 | 用途 |
 | --- | --- |
 | `main.py` | 注册、权限、指令和配置 |
-| `collector.py` | 状态采集与单位格式化 |
+| `collector.py` | 状态采集与单位格式化（屎山主体，改之前先备份） |
 | `textreports.py` | 文本输出 |
 | `renderer.py` | 图片渲染与浏览器管理 |
 | `_conf_schema.json` | WebUI 配置定义 |
-| `tests/test_host_monitor.py` | 回归测试 |
+| `tests/test_host_monitor.py` | 回归测试（只覆盖纯函数） |
 
 `collect_snapshot()` 支持三种进程模式：
 
@@ -111,7 +130,7 @@
 - `count`：只统计进程数量。
 - `details`：读取两次进程表并计算排行。
 
-CPU、网络和磁盘速率通过两次采样计算。
+CPU、网络和磁盘速率通过两次采样计算，采样间隔内机器繁忙时数值会抖动，这是特性不是 bug。
 
 ## 安装与更新
 
@@ -139,6 +158,10 @@ python -m playwright install-deps chromium
 - 宿主机安装：显示这台宿主机的状态。
 - 容器安装：只显示容器能看到的信息，不一定是整台宿主机的完整状态。
 
+## 卸载
+
+删掉插件目录并重载插件即可。如果图片模式残留了 Chromium 进程，手动 `pkill chromium` 清理。
+
 ## 开发自检（可选）
 
 以下命令仅供插件开发或排障使用，普通用户无需执行。请在 AstrBot 根目录运行：
@@ -148,6 +171,8 @@ cd data/plugins/astrbot_plugin_host_monitor
 python -m py_compile *.py
 python -m unittest discover -s tests -v
 ```
+
+注意：测试依赖 `astrbot` 模块，仓库里的测试自带一个最小 stub，所以宿主机 Python 也能跑；但这只说明语法和纯函数逻辑没坏，**不代表真机采集正常**。
 
 也可以直接在终端输出一次状态概览：
 
@@ -172,3 +197,7 @@ async def main():
 asyncio.run(main())
 PY
 ```
+
+## 最后
+
+再次提醒：**这是一个自用玩具，不是监控产品。** 出了问题请先怀疑它，再怀疑你的机器。
