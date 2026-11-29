@@ -1,0 +1,29 @@
+name: tests
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.13"]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      # 测试自身会 stub astrbot 包，因此无需安装 AstrBot 或 requirements.txt。
+      - name: Byte-compile sources and tests
+        run: python -m py_compile *.py tests/*.py
+
+      - name: Run unittest suite
+        run: python -m unittest discover -s tests -v
+        working-directory: .

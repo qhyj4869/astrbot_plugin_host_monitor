@@ -1,0 +1,8 @@
+# 图片模式（render_mode=image）的可选依赖清单。
+# 只把主机状态渲染成图片时才需要 Playwright；文本模式用标准库即可，无需安装。
+# 与 requirements.txt 的依赖集合相同，便于只想显式安装图片依赖的用户使用。
+#
+# 安装示例：
+#   pip install -r requirements-image.txt
+#   playwright install chromium
+playwright>=1.40

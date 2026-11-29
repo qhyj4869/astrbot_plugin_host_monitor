@@ -28,6 +28,10 @@ LAUNCH_TIMEOUT = 30.0  # 首次启动浏览器（含下载/解压）的等待上
 RENDER_TIMEOUT = 25.0  # 单张图片的渲染上限
 VIEWPORT_WIDTH = 760
 DEVICE_SCALE = 2  # 2 倍图，手机上不糊
+# 详情页可能很长（分区、进程、扩展指标一多就会很高）。整页截图在手机上
+# 需要不停上下滑动，所以把图片高度裁到 2400 CSS 像素以内，保证一张图
+# 大致能在一两屏内看完；超出部分由裁剪舍弃（不缩放，避免文字变糊）。
+MAX_IMAGE_HEIGHT = 2400
 
 # 浏览器启动参数：容器 / root 环境下的常规组合
 LAUNCH_ARGS = [
@@ -139,6 +143,21 @@ body {
 .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
 """
 _CSS = _CSS.replace("__WIDTH__", str(VIEWPORT_WIDTH)).replace("__FONT__", _FONT_STACK)
+
+
+# --------------------------------------------------------------------------- #
+# 图片高度裁剪
+# --------------------------------------------------------------------------- #
+def clip_height(
+    content_height: float, max_height: float = MAX_IMAGE_HEIGHT
+) -> float | None:
+    """内容高度超过上限时返回裁剪高度，否则返回 None（表示用整页截图）。"""
+    # 高度非法（测量失败 / 空页面）时同样回退整页截图，交给浏览器决定。
+    if content_height <= 0 or max_height <= 0:
+        return None
+    if content_height <= max_height:
+        return None
+    return float(max_height)
 
 
 # --------------------------------------------------------------------------- #
@@ -706,13 +725,21 @@ class ImageRenderer:
 
     # ---------------------------------------------------------------- 对外
     async def render(
-        self, html_text: str, *, prefix: str = "status"
+        self,
+        html_text: str,
+        *,
+        prefix: str = "status",
+        max_height: float | None = None,
     ) -> tuple[str | None, str | None]:
         """把 HTML 渲染成 PNG。
 
         返回 ``(路径, 错误信息)``：成功为 ``(路径, None)``，失败为 ``(None, 错误)``。
         错误在持锁期间计算并返回，调用方应使用返回值；`last_error` 仅为
         向后兼容继续维护。
+
+        传入 ``max_height`` 时，若内容高度超过该值则只截取顶部一段
+        （``clip``），避免详情页生成过长的图片；未传或高度未超限时保持
+        整页截图。
         """
         if self._closed:
             self.last_error = "渲染器已关闭"
@@ -755,10 +782,45 @@ class ImageRenderer:
                     page.set_content(html_text, wait_until="load"),
                     timeout=RENDER_TIMEOUT,
                 )
-                path = self._new_path(prefix)
-                await asyncio.wait_for(
-                    page.screenshot(path=path, full_page=True), timeout=RENDER_TIMEOUT
+                # 量一下整页内容高度：量失败（页面异常/被导航）就当作未知，
+                # 回退到整页截图，不影响本次渲染结果。
+                content_height: float | None
+                try:
+                    content_height = float(
+                        await page.evaluate("document.documentElement.scrollHeight")
+                    )
+                except Exception:  # noqa: BLE001 - 量高失败不影响截图
+                    content_height = None
+                limit = (
+                    clip_height(content_height, max_height)
+                    if max_height and content_height is not None
+                    else None
                 )
+                path = self._new_path(prefix)
+                if limit is not None:
+                    # 页面可能比默认视口窄，裁剪宽度取二者较小值，避免右边留白。
+                    viewport = page.viewport_size or {}
+                    clip_width = min(
+                        VIEWPORT_WIDTH, viewport.get("width") or VIEWPORT_WIDTH
+                    )
+                    await asyncio.wait_for(
+                        page.screenshot(
+                            path=path,
+                            full_page=False,
+                            clip={
+                                "x": 0,
+                                "y": 0,
+                                "width": clip_width,
+                                "height": limit,
+                            },
+                        ),
+                        timeout=RENDER_TIMEOUT,
+                    )
+                else:
+                    await asyncio.wait_for(
+                        page.screenshot(path=path, full_page=True),
+                        timeout=RENDER_TIMEOUT,
+                    )
                 # 文件清理放到线程池，避免同步 listdir/remove 卡住事件循环
                 await asyncio.to_thread(self._prune)
                 return path, None

@@ -1,6 +1,6 @@
 # 主机状态（屎山预警 ⚠️）
 
-![version](https://img.shields.io/badge/version-v2.1.0-blue) ![AstrBot](https://img.shields.io/badge/AstrBot-%E2%89%A54.0.0-orange) ![license](https://img.shields.io/badge/license-MIT-green)
+![version](https://img.shields.io/badge/version-v2.1.0-blue) ![AstrBot](https://img.shields.io/badge/AstrBot-%E2%89%A54.0.0-orange) ![license](https://img.shields.io/badge/license-MIT-green) ![tests](https://github.com/qhyj4869/astrbot_plugin_host_monitor/actions/workflows/tests.yml/badge.svg)
 
 > **🚨 警告：这是一个屎山插件，不要轻易使用。**
 >
@@ -9,7 +9,7 @@
 ## 为什么说它是屎山
 
 - **强绑定 Linux，且只认 Ubuntu/Debian 系**：大量假设直接来自 `/proc`、`/sys` 的字段格式和 Debian 的目录习惯，换发行版（尤其 Alpine、CentOS 老内核、非 x86 架构）大概率读到空值或异常。
-- **解析逻辑靠猜**：`/proc/stat`、`/proc/diskstats`、`/proc/net/*`、DMI 等文件没有稳定 ABI，内核或容器运行时一升级，字段就可能对不上，数字会莫名其妙变成 0 或负数。
+- **解析逻辑靠猜**：`/proc/stat`、`/proc/diskstats`、`/proc/net/*`、DMI 等文件没有稳定 ABI，内核或容器运行时一升级，字段就可能对不上，数字会莫名其妙变成 0 或负数。好消息是解析逻辑现在集中在 `parsers.py`，且有真实样本回归测试，坏了至少能测出来。
 - **容器环境信息残缺**：在容器里只看得到容器自己的 cgroup 视角，内存、CPU、进程数都可能是「假」的，别拿它当宿主机监控用。
 - **采集有副作用**：会扫描 `/proc` 全量进程表、读取网络连接表、按配置执行 `nvidia-smi` / `docker` 等外部命令；在进程数或连接数上万的机器上，单次采集可能肉眼可见地卡顿。
 - **图片模式很重**：依赖 Playwright + Chromium，冷启动慢、内存占用高，浏览器进程管理一旦出问题会留下孤儿进程。默认还开着图片模式。
@@ -44,8 +44,9 @@
 | --- | --- | --- |
 | `/服务器状态` | `/主机状态`、`/serverstatus` | 状态概览 |
 | `/主机详情` | `/详细状态`、`/hostdetail` | 状态详情 |
+| `/主机诊断` | `/hostdiag` | 配置、采集耗时与错误信息（排障用） |
 
-同一用户 5 秒内重复触发会被节流，返回提示而不重新采集渲染。
+同一用户 5 秒内重复触发会被节流，返回提示而不重新采集渲染。图片渲染有全局并发上限，多个请求同时到达时部分请求会自动回退为文本。
 
 ## 权限
 
@@ -67,6 +68,7 @@
 - 磁盘空间按真实分区合计；配置的 `disk_path` 若属于已统计的文件系统不会重复计入。
 - 流量是网卡自系统启动以来的上传/下载总量，重启后归零。
 - 网络连接数为 TCP 与 UDP 连接总数，数值会随 TIME_WAIT 涨落，看起来「忽大忽小」是正常的。
+- 在容器里运行时，内存与 CPU 优先读取 cgroup 限额；读不到限额才回退到宿主机的 `/proc`，所以「容器限额」和「宿主机总量」不会混在一起显示。
 - NFS/CIFS/FUSE 等网络文件系统不读取容量（只登记挂载信息），因为服务端卡死时 `statvfs` 会把采集线程一起拖进 D 状态。
 - 概览只统计进程数量，不读取完整进程表。
 - 某些字段（如温度、GPU）在虚拟机里读不到属于正常现象，别当 bug 报。
@@ -90,7 +92,9 @@
 
 ## 配置
 
-在 WebUI 插件配置页修改，**保存后必须在插件管理页重载插件（或重启 AstrBot）才会生效**；配置只在插件加载时读取一次，改了没生效不是 bug。
+在 WebUI 插件配置页修改，**保存后会在下一次触发指令时自动生效**（插件会在每次命令开始时重新读取配置）；万一不生效，再重载一次插件即可。
+
+另外，`extended_metrics=true` 时执行的 `nvidia-smi`、`docker` 结果会缓存 30 秒，避免每次详情命令都重新执行外部命令。
 
 | 配置 | 默认 | 说明 |
 | --- | --- | --- |
@@ -117,12 +121,15 @@
 
 | 文件 | 用途 |
 | --- | --- |
-| `main.py` | 注册、权限、指令和配置 |
-| `collector.py` | 状态采集与单位格式化（屎山主体，改之前先备份） |
+| `main.py` | 注册、权限、指令、配置与诊断 |
+| `collector.py` | 采集入口、cgroup 修正与 I/O（`/proc` 读取、statvfs、外部命令） |
+| `parsers.py` | 纯解析层：`/proc` 文本 → 数据（无文件 I/O，可单独测试） |
 | `textreports.py` | 文本输出 |
 | `renderer.py` | 图片渲染与浏览器管理 |
 | `_conf_schema.json` | WebUI 配置定义 |
-| `tests/test_host_monitor.py` | 回归测试（只覆盖纯函数） |
+| `tests/test_host_monitor.py` | 回归测试（纯函数与权限） |
+| `tests/fixtures/` + `tests/test_parser_fixtures.py` | 真实 `/proc` 样本与解析回归 |
+| `.github/workflows/tests.yml` | GitHub Actions 自动跑测试 |
 
 `collect_snapshot()` 支持三种进程模式：
 
@@ -144,9 +151,10 @@ data/plugins/astrbot_plugin_host_monitor/
 
 ### 图片模式依赖
 
-图片模式需要 Playwright 和 Chromium。安装插件依赖后，在运行 AstrBot 的 Python 环境中执行：
+图片模式需要 Playwright 和 Chromium。文本模式不需要任何第三方依赖，`requirements.txt` 里只声明了 Playwright（AstrBot 安装插件时会自动装）。如果安装插件时没有自动装，或你想手动补装：
 
 ```bash
+pip install -r requirements-image.txt   # 内容与 requirements.txt 一致，仅 playwright
 python -m playwright install chromium
 python -m playwright install-deps chromium
 ```
@@ -172,7 +180,9 @@ python -m py_compile *.py
 python -m unittest discover -s tests -v
 ```
 
-注意：测试依赖 `astrbot` 模块，仓库里的测试自带一个最小 stub，所以宿主机 Python 也能跑；但这只说明语法和纯函数逻辑没坏，**不代表真机采集正常**。
+注意：测试依赖 `astrbot` 模块，仓库里的测试自带一个最小 stub，所以宿主机 Python 也能跑；但这只说明语法和纯函数逻辑没坏，**不代表真机采集正常**。GitHub Actions 会在每次 push 时自动跑这套测试（见 `tests` 徽章）。
+
+`tests/fixtures/` 下保存了真实格式的 `/proc` 样本，`tests/test_parser_fixtures.py` 用它们回归解析逻辑，不依赖运行环境。
 
 也可以直接在终端输出一次状态概览：
 

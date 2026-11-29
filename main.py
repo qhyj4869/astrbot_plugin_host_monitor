@@ -1,6 +1,6 @@
 """AstrBot 主机状态插件。
 
-`/服务器状态` 输出概览，`/主机详情` 输出详情。
+`/服务器状态` 输出概览，`/主机详情` 输出详情，`/主机诊断` 输出插件自检信息。
 数据从本机 /proc、/sys 等路径读取，默认输出图片，失败时改为文本。
 """
 
@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import platform
 import re
 import time
 from typing import Any
@@ -16,9 +17,10 @@ from astrbot.api import AstrBotConfig, logger
 from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.star import Context, Star, register
 
-from .collector import collect_snapshot
+from .collector import IS_LINUX, collect_snapshot
 from .renderer import (
     IMAGE_DIRNAME,
+    MAX_IMAGE_HEIGHT,
     ImageRenderer,
     build_compact_html,
     build_detail_html,
@@ -33,6 +35,7 @@ DATA_DIR = os.path.join(PLUGIN_DIR, "data")
 
 RENDER_CALL_TIMEOUT = 90.0  # 单次图片渲染的整体超时（含浏览器启动），超时回退文本
 COMMAND_COOLDOWN = 5.0  # 同一发送者两条命令的最小请求间隔（秒），纯内存冷却，不进配置
+RENDER_CONCURRENCY = 1  # 同时只跑一张图；渲染繁忙时后续请求直接回退文本
 PLUGIN_VERSION_FALLBACK = "2.1.0"  # metadata.yaml 读不到时的兜底版本
 
 
@@ -86,6 +89,88 @@ def _safe_bool(value: Any, fallback: bool) -> bool:
 
 
 # --------------------------------------------------------------------------- #
+# 平台提示与诊断文本（纯函数，便于单测）
+# --------------------------------------------------------------------------- #
+_SECTION_LABELS = {
+    "system": "系统",
+    "resource": "资源",
+    "disk": "磁盘",
+    "network": "网络",
+    "process": "进程",
+    "errors": "错误",
+}
+
+
+def _unsupported_platform_message(system: str) -> str:
+    """非 Linux 平台返回提示文本，Linux 返回空字符串。
+
+    采集逻辑只认 /proc、/sys，其他平台无法工作；这里只做提示，不抛异常。
+    """
+    if system == "Linux":
+        return ""
+    return (
+        f"本插件仅支持 Linux 系统（当前：{system or '未知'}），"
+        "无法读取主机状态。"
+    )
+
+
+def _format_diagnostics(
+    *,
+    version: str,
+    render_mode: str,
+    admin_only: bool,
+    allowed_users: int,
+    sample_interval: float,
+    disk_path: str,
+    network_interface: str,
+    cache_ttl: float,
+    extended_metrics: bool,
+    top_n: int,
+    max_partitions: int,
+    sections: dict[str, bool],
+    renderer_closed: bool,
+    renderer_error: str | None,
+    elapsed_ms: float | None,
+    errors: list[str] | tuple[str, ...],
+    collect_error: str | None = None,
+) -> str:
+    """把诊断值拼成纯文本报告；本函数不读配置、不碰全局状态。"""
+    mode_text = "图片" if render_mode == "image" else "文本"
+    section_text = " / ".join(
+        f"{_SECTION_LABELS.get(key, key)} {'开' if enabled else '关'}"
+        for key, enabled in sections.items()
+    ) or "无"
+    if collect_error:
+        collect_text = f"失败（{collect_error}）"
+    elif elapsed_ms is None:
+        collect_text = "未执行"
+    else:
+        collect_text = f"{elapsed_ms:.1f} ms"
+    error_text = "；".join(str(item) for item in errors) if errors else "无"
+    lines = [
+        "【主机状态插件诊断】",
+        f"插件版本：{version}",
+        f"输出方式：{mode_text}（{render_mode}）",
+        f"仅管理员：{'是' if admin_only else '否'}",
+        f"授权用户：{allowed_users} 人",
+        f"采样间隔：{sample_interval:g} 秒",
+        f"磁盘路径：{disk_path}",
+        f"监控网卡：{network_interface or '全部物理网卡'}",
+        f"快照缓存：{cache_ttl:g} 秒",
+        f"扩展指标：{'开' if extended_metrics else '关'}",
+        f"进程排行：{top_n}",
+        f"分区上限：{max_partitions}",
+        f"显示分区：{section_text}",
+        f"渲染器：{'已关闭' if renderer_closed else '可用'}",
+        f"最近渲染错误：{renderer_error or '无'}",
+        f"本次采集：{collect_text}",
+        f"采集异常：{collect_error or '无'}",
+        f"读取错误：{error_text}",
+    ]
+    return "\n".join(lines)
+
+
+# --------------------------------------------------------------------------- #
 # 插件
 # --------------------------------------------------------------------------- #
 @register(
@@ -105,6 +190,8 @@ class HostMonitorPlugin(Star):
         self._snapshot_lock = asyncio.Lock()
         self._snapshot_cache: dict[tuple[bool, str], tuple[float, dict[str, Any]]] = {}
         self._last_request: dict[str, float] = {}  # 发送者 -> 上次放行的时刻
+        # 全局渲染并发上限：Chrome 同时只跑一张图，多出来的请求改用文本
+        self._render_sem = asyncio.Semaphore(RENDER_CONCURRENCY)
 
         logger.info(
             f"主机状态插件 v{PLUGIN_VERSION} 已加载"
@@ -120,6 +207,8 @@ class HostMonitorPlugin(Star):
         # AstrBot 在“保存后重载插件”时会重新实例化本类，因此本方法随
         # __init__ 再次执行；没有可靠的配置更新事件可订阅，这里显式打一条
         # 日志便于确认配置确实生效（README 的重载提示由文档侧另行加强）。
+        # 另外各指令入口也会再调一次：WebUI 保存后配置对象通常是原地更新的，
+        # 这样不重载插件也能让新配置生效。
         cfg = self.config
         self.disk_path = str(cfg.get("disk_path") or "/")
         self.network_interface = str(cfg.get("network_interface") or "").strip()
@@ -242,23 +331,34 @@ class HostMonitorPlugin(Star):
         """按需把报告渲染成图片；未开启图片模式或渲染失败时返回 None（调用方回退文本）。"""
         if self.render_mode != "image":
             return None
+        # 已有渲染占着名额时立刻回退文本，不排队等 Chromium；
+        # 文本模式在上一行就返回，完全不碰信号量。
+        if self._render_sem.locked():
+            logger.info("主机状态：图片渲染正忙，%s 先回退纯文本", kind)
+            return None
         try:
-            if kind == "compact":
-                html_text = build_compact_html(snapshot)
-            else:
-                html_text = build_detail_html(
-                    snapshot,
-                    top_n=self.top_n,
-                    process_sort_key=self.process_sort_key,
-                    max_partitions=self.max_partitions,
-                    disk_path=self.disk_path,
-                    sections=self.sections,
+            # async with 保证超时 / 异常 / 取消等所有路径都能释放信号量
+            async with self._render_sem:
+                if kind == "compact":
+                    html_text = build_compact_html(snapshot)
+                else:
+                    html_text = build_detail_html(
+                        snapshot,
+                        top_n=self.top_n,
+                        process_sort_key=self.process_sort_key,
+                        max_partitions=self.max_partitions,
+                        disk_path=self.disk_path,
+                        sections=self.sections,
+                    )
+                # 详情图限制最大高度，紧凑图保持整页截图
+                max_height = MAX_IMAGE_HEIGHT if kind != "compact" else None
+                # 调用方整体超时兜底：防止信号量被渲染长时间占住
+                path, render_error = await asyncio.wait_for(
+                    self._renderer.render(
+                        html_text, prefix=kind, max_height=max_height
+                    ),
+                    timeout=RENDER_CALL_TIMEOUT,
                 )
-            # 调用方整体超时兜底：防止锁被渲染长时间占住
-            path, render_error = await asyncio.wait_for(
-                self._renderer.render(html_text, prefix=kind),
-                timeout=RENDER_CALL_TIMEOUT,
-            )
         except TimeoutError:
             logger.warning(
                 f"主机状态：{kind} 图片渲染超时（>{RENDER_CALL_TIMEOUT:.0f}s），回退纯文本"
@@ -283,9 +383,16 @@ class HostMonitorPlugin(Star):
         if not self._allowed(event):
             yield event.plain_result("无权查看主机状态。")
             return
+        self._reload_settings()  # WebUI 保存的配置即时生效
+        unsupported = _unsupported_platform_message(platform.system())
+        if unsupported:
+            yield event.plain_result(unsupported)
+            return
         if self._rate_limited(event):
             yield event.plain_result("请求太频繁，请稍后再试。")
             return
+        if not self.admin_only:  # 开放模式下留一条审计日志
+            logger.info("主机状态：用户 %s 查询了 %s", event.get_sender_id(), "概览")
         try:
             snapshot = await self._get_snapshot(include_deep=False, process_mode="count")
         except Exception as exc:  # noqa: BLE001 - 兜底，避免采集异常导致插件不可用
@@ -312,9 +419,16 @@ class HostMonitorPlugin(Star):
         if not self._allowed(event):
             yield event.plain_result("无权查看主机状态。")
             return
+        self._reload_settings()  # WebUI 保存的配置即时生效
+        unsupported = _unsupported_platform_message(platform.system())
+        if unsupported:
+            yield event.plain_result(unsupported)
+            return
         if self._rate_limited(event):
             yield event.plain_result("请求太频繁，请稍后再试。")
             return
+        if not self.admin_only:  # 开放模式下留一条审计日志
+            logger.info("主机状态：用户 %s 查询了 %s", event.get_sender_id(), "详情")
         try:
             snapshot = await self._get_snapshot(include_deep=True, process_mode="details")
         except Exception as exc:  # noqa: BLE001
@@ -330,6 +444,55 @@ class HostMonitorPlugin(Star):
         except Exception:  # noqa: BLE001 - 文本回退也不能把命令弄崩
             logger.error("生成纯文本详情报告失败", exc_info=True)
             text = "生成状态详情失败，请查看 AstrBot 日志。"
+        yield event.plain_result(text)
+
+    # ------------------------------------------------------------------ #
+    # 指令：插件诊断（仅管理员，不计入限流）
+    # ------------------------------------------------------------------ #
+    @filter.command("主机诊断", alias={"hostdiag"})
+    async def host_diagnostics(self, event: AstrMessageEvent):
+        """输出配置、渲染器状态和一次真实采集的耗时，便于排查问题。"""
+        if not self._allowed(event):
+            yield event.plain_result("无权查看主机状态。")
+            return
+        self._reload_settings()  # 诊断应当反映当前生效的配置
+        unsupported = _unsupported_platform_message(platform.system())
+        if unsupported:
+            yield event.plain_result(unsupported)
+            return
+        if not self.admin_only:  # 开放模式下留一条审计日志
+            logger.info("主机状态：用户 %s 查询了 %s", event.get_sender_id(), "诊断")
+        elapsed_ms: float | None = None
+        errors: list[str] = []
+        collect_error: str | None = None
+        try:
+            # 诊断要真实耗时，这里绕过快照缓存直接采集一次
+            started = time.perf_counter()
+            snapshot = await self._snapshot(include_deep=True, process_mode="details")
+            elapsed_ms = (time.perf_counter() - started) * 1000.0
+            errors = list(snapshot.get("errors") or [])
+        except Exception as exc:  # noqa: BLE001 - 采集失败也要把诊断结果发出去
+            collect_error = f"{type(exc).__name__}: {exc}"
+            logger.error("主机诊断：采集失败: %s", exc, exc_info=True)
+        text = _format_diagnostics(
+            version=PLUGIN_VERSION,
+            render_mode=self.render_mode,
+            admin_only=self.admin_only,
+            allowed_users=len(self.allowed_users),
+            sample_interval=self.sample_interval,
+            disk_path=self.disk_path,
+            network_interface=self.network_interface,
+            cache_ttl=self.cache_ttl,
+            extended_metrics=self.extended_metrics,
+            top_n=self.top_n,
+            max_partitions=self.max_partitions,
+            sections=self.sections,
+            renderer_closed=bool(getattr(self._renderer, "_closed", False)),
+            renderer_error=getattr(self._renderer, "last_error", None),
+            elapsed_ms=elapsed_ms,
+            errors=errors,
+            collect_error=collect_error,
+        )
         yield event.plain_result(text)
 
     async def terminate(self) -> None:

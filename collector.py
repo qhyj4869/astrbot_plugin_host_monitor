@@ -4,6 +4,10 @@
 * 可以在 AstrBot 进程内安全调用（所有采集都放进线程，不阻塞事件循环）；
 * 可以脱离 AstrBot 单独导入测试。
 
+本模块负责 I/O 与快照编排：纯 /proc 文本解析集中在 ``parsers.py``
+（``parse_*`` / ``compute_memory`` 只接收文本、不接触文件系统与时钟），
+本模块的函数通过读取文件后调用它们实现，并重新导出这些公开名字以保持兼容。
+
 单项指标采集失败时只记录到 ``errors``，不影响其它指标。
 """
 
@@ -13,7 +17,6 @@ import asyncio
 import logging
 import os
 import platform
-import pwd
 import re
 import shutil
 import socket
@@ -22,18 +25,73 @@ import subprocess
 import time
 from typing import Any, Callable
 
+# 纯 /proc 文本解析已拆到 parsers.py，本模块只保留 I/O 与编排。
+# 这些名字同时重新导出，保证 ``collector.<name>`` 仍然可用（向后兼容）。
+try:  # 以插件包方式导入（AstrBot 运行时、包内单测）
+    from .parsers import (
+        SECTOR_SIZE,
+        VIRTUAL_DISK_RE,
+        VIRTUAL_IFACE_PREFIXES,
+        WHOLE_DISK_RE,
+        compute_memory,
+        decode_mount_field,
+        parse_connection_text,
+        parse_cpu_times,
+        parse_diskstats,
+        parse_meminfo,
+        parse_net_dev,
+        sanitize_field,
+    )
+except ImportError:  # 单测按文件路径单独加载 collector.py 时没有包上下文
+    import importlib.util as _importlib_util
+    import sys as _sys
+
+    _PARSERS_NAME = "_host_monitor_parsers"
+    _PARSERS_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "parsers.py")
+    _parsers_spec = _importlib_util.spec_from_file_location(_PARSERS_NAME, _PARSERS_PATH)
+    if _parsers_spec is None or _parsers_spec.loader is None:  # pragma: no cover
+        raise ImportError(f"无法加载 parsers.py: {_PARSERS_PATH}") from None
+    _parsers_module = _importlib_util.module_from_spec(_parsers_spec)
+    _sys.modules[_PARSERS_NAME] = _parsers_module
+    _parsers_spec.loader.exec_module(_parsers_module)
+    from _host_monitor_parsers import (  # type: ignore[import-not-found]  # noqa: E402
+        SECTOR_SIZE,
+        VIRTUAL_DISK_RE,
+        VIRTUAL_IFACE_PREFIXES,
+        WHOLE_DISK_RE,
+        compute_memory,
+        decode_mount_field,
+        parse_connection_text,
+        parse_cpu_times,
+        parse_diskstats,
+        parse_meminfo,
+        parse_net_dev,
+        sanitize_field,
+    )
+
 try:  # fcntl 仅 Linux 提供；非 Linux 平台导入本模块时不应失败
     import fcntl  # type: ignore[import-not-found]
 except ImportError:  # pragma: no cover - 非 Linux 环境
     fcntl = None  # type: ignore[assignment]
 
+try:  # pwd 仅 Unix 提供；模块在非 Linux 环境也应能导入（便于开发/单测）
+    import pwd  # type: ignore[import-not-found]
+except ImportError:  # pragma: no cover - 非 Linux 环境
+    pwd = None  # type: ignore[assignment]
+
 logger = logging.getLogger("astrbot")
+
+# 当前解释器所在平台是否为 Linux；非 Linux 下 /proc、/sys 采集不可用，
+# 仅供调用方判断，本模块所有采集函数自身都已按“读不到即 None/默认值”兜底。
+IS_LINUX = platform.system() == "Linux"
 
 BYTE_UNITS = ("B", "KiB", "MiB", "GiB", "TiB", "PiB")
 
 CLK_TCK = os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100
 PAGE_SIZE = os.sysconf("SC_PAGE_SIZE") if hasattr(os, "sysconf") else 4096
-SECTOR_SIZE = 512
+# 扇区大小 / 网卡与磁盘设备的识别规则属于纯解析常量，定义在 parsers.py，
+# 由本模块顶部重新导出：SECTOR_SIZE、WHOLE_DISK_RE、VIRTUAL_DISK_RE、
+# VIRTUAL_IFACE_PREFIXES。
 
 PROC_STAT = "/proc/stat"
 PROC_MEMINFO = "/proc/meminfo"
@@ -47,6 +105,19 @@ OS_RELEASE = "/etc/os-release"
 SYS_THERMAL = "/sys/class/thermal"
 SYS_POWER_SUPPLY = "/sys/class/power_supply"
 SYS_NET = "/sys/class/net"
+
+# cgroup 资源限制：容器内 /proc/meminfo、/proc/cpuinfo 反映的是宿主机口径，
+# 只有 cgroup 文件才代表容器实际可用的内存 / CPU 配额
+CGROUP_V2_MEMORY_MAX = "/sys/fs/cgroup/memory.max"
+CGROUP_V2_MEMORY_CURRENT = "/sys/fs/cgroup/memory.current"
+CGROUP_V2_CPU_MAX = "/sys/fs/cgroup/cpu.max"
+CGROUP_V1_MEMORY_LIMIT = "/sys/fs/cgroup/memory/memory.limit_in_bytes"
+CGROUP_V1_MEMORY_USAGE = "/sys/fs/cgroup/memory/memory.usage_in_bytes"
+CGROUP_V1_CPU_QUOTA = "/sys/fs/cgroup/cpu/cpu.cfs_quota_us"
+CGROUP_V1_CPU_PERIOD = "/sys/fs/cgroup/cpu/cpu.cfs_period_us"
+# cgroup v1 用接近 ULONG_MAX 的哨兵值表示“无限制”（通常 9223372036854771712），
+# 超过该阈值一律视为未设限，避免把天文数字当成真实内存上限
+CGROUP_UNLIMITED_BYTES = 1 << 60
 
 # 伪文件系统 / 与主机容量无关的挂载，不参与磁盘统计
 EXCLUDED_FS = {
@@ -69,12 +140,8 @@ NETWORK_FS_PREFIX = "fuse."  # fuse.sshfs / fuse.rclone 等 FUSE 网络挂载
 EXCLUDED_MOUNT_PREFIXES = ("/snap", "/var/lib/docker/rootfs", "/var/lib/kubelet")
 # loop / 光驱 / 内存盘设备
 EXCLUDED_DEVICE_RE = re.compile(r"^/dev/(loop|ram|sr|fd|zram|nbd)")
-# 容器 / 虚拟化产生的网卡，默认不计入「服务器流量」，避免 docker、veth 干扰
-VIRTUAL_IFACE_PREFIXES = ("veth", "docker", "br-", "virbr", "tun", "tap", "vmnet", "lo")
-# 整盘设备名（含分区时会被排除），用于磁盘 IO 统计
-WHOLE_DISK_RE = re.compile(r"^(sd[a-z]+|vd[a-z]+|xvd[a-z]+|hd[a-z]+|nvme\d+n\d+|mmcblk\d+)$")
-# 主机只有这类虚拟 / 聚合设备（无物理整盘）时的磁盘 IO 回退统计对象
-VIRTUAL_DISK_RE = re.compile(r"^(dm-\d+|md\d+|rbd\d+)$")
+# 网卡 / 整盘设备的识别规则（VIRTUAL_IFACE_PREFIXES、WHOLE_DISK_RE、
+# VIRTUAL_DISK_RE）随解析逻辑移到 parsers.py，此处通过顶部导入重新导出。
 
 
 # --------------------------------------------------------------------------- #
@@ -330,18 +397,12 @@ def collect_cpu_static() -> dict[str, Any]:
 
 
 def read_cpu_times() -> list[list[int]]:
-    """读取 /proc/stat 的 cpu 行，返回 [[idle, total], ...]，索引 0 为整机。"""
-    result: list[list[int]] = []
-    for line in read_text(PROC_STAT).splitlines():
-        if not line.startswith("cpu"):
-            break
-        parts = line.split()
-        if len(parts) < 5:
-            continue
-        values = [int(item) for item in parts[1:]]
-        idle = values[3] + (values[4] if len(values) > 4 else 0)  # idle + iowait
-        result.append([idle, sum(values)])
-    return result
+    """读取 /proc/stat 的 cpu 行，返回 [[idle, total], ...]，索引 0 为整机。
+
+    解析细节（字段含义、遇到非 cpu 行即停止）见 ``parsers.parse_cpu_times``；
+    本函数只负责读取文件，读取失败仍按原样抛 OSError 交由上层记录。
+    """
+    return parse_cpu_times(read_text(PROC_STAT))
 
 
 def compute_cpu_usage(
@@ -381,47 +442,156 @@ def collect_load() -> dict[str, float]:
 # 内存 / SWAP
 # --------------------------------------------------------------------------- #
 def collect_memory() -> dict[str, dict[str, Any]]:
-    info: dict[str, int] = {}
-    for line in read_text(PROC_MEMINFO).splitlines():
-        key, _, rest = line.partition(":")
-        fields = rest.split()
-        if fields:
-            try:
-                info[key] = int(fields[0]) * 1024
-            except ValueError:
-                continue
+    """读取 /proc/meminfo 并推导内存 / SWAP 指标；默认口径标记 ``source="proc"``。
 
-    total = info.get("MemTotal", 0)
-    available = info.get("MemAvailable")
-    if available is None:
-        available = info.get("MemFree", 0) + info.get("Buffers", 0) + info.get("Cached", 0)
-    cached = max(
-        info.get("Cached", 0) + info.get("SReclaimable", 0) - info.get("Shmem", 0), 0
-    )
-    buffers = info.get("Buffers", 0)
-    used = max(total - available, 0)
+    推导逻辑（available / cached / used / percent 等口径）见
+    ``parsers.compute_memory``；``source`` 由本 I/O 层添加，容器内
+    ``apply_cgroup_memory`` 会把它改写为 "cgroup"。
+    """
+    result = compute_memory(parse_meminfo(read_text(PROC_MEMINFO)))
+    result["memory"]["source"] = "proc"
+    return result
 
-    swap_total = info.get("SwapTotal", 0)
-    swap_free = info.get("SwapFree", 0)
-    swap_used = max(swap_total - swap_free, 0)
+
+# --------------------------------------------------------------------------- #
+# cgroup 限额（容器口径修正）
+# --------------------------------------------------------------------------- #
+def _read_cgroup_text(path: str) -> str | None:
+    """读取单个 cgroup 文件；文件不存在或无权限时返回 None。
+
+    宿主机上通常不存在 cgroup 限额文件，因此“读不到”属于正常情况，
+    不记入 errors，也不抛出异常。
+    """
+    try:
+        return read_text(path).strip()
+    except OSError:
+        return None
+
+
+def _cgroup_int(raw: str | None) -> int | None:
+    """解析 cgroup 文件中的整数；空值、"max" 或非法内容返回 None。"""
+    if raw is None:
+        return None
+    value = raw.strip()
+    if not value or value == "max":
+        return None
+    try:
+        return int(value)
+    except ValueError:
+        return None
+
+
+def _parse_cgroup_memory_limit(raw: str | None) -> int | None:
+    """解析内存上限；"max"、0、负数与 v1 无限制哨兵值都返回 None。"""
+    value = _cgroup_int(raw)
+    if value is None or value <= 0 or value >= CGROUP_UNLIMITED_BYTES:
+        return None
+    return value
+
+
+def _parse_cgroup_cpu_quota(quota_raw: str | None, period_raw: str | None) -> float | None:
+    """由 quota / period 计算可用核心数；"max" 或非法值返回 None。"""
+    quota = _cgroup_int(quota_raw)
+    period = _cgroup_int(period_raw)
+    if not quota or not period or quota <= 0 or period <= 0:
+        return None
+    return round(quota / period, 2)
+
+
+def read_cgroup_limits() -> dict[str, Any]:
+    """读取当前进程所在 cgroup 的内存 / CPU 配额。
+
+    返回 ``{"memory_limit", "memory_current", "cpu_cores"}``，任一字段读不到
+    即为 None。优先使用 cgroup v2（``memory.max`` / ``memory.current`` /
+    ``cpu.max``），v2 文件不存在时回退 cgroup v1。
+
+    容器内 /proc 统计的是宿主机资源，直接展示会严重高估可用内存与核心数，
+    因此采集快照时以本函数的限额为准。本函数不抛异常。
+    """
+    memory_limit: int | None = None
+    memory_current: int | None = None
+    cpu_cores: float | None = None
+
+    # 内存：v2 的 memory.max 存在（即使是 "max"）就说明系统在用 v2，不再看 v1
+    memory_max_raw = _read_cgroup_text(CGROUP_V2_MEMORY_MAX)
+    if memory_max_raw is not None:
+        memory_limit = _parse_cgroup_memory_limit(memory_max_raw)
+        memory_current = _cgroup_int(_read_cgroup_text(CGROUP_V2_MEMORY_CURRENT))
+    else:
+        memory_limit_raw = _read_cgroup_text(CGROUP_V1_MEMORY_LIMIT)
+        if memory_limit_raw is not None:
+            memory_limit = _parse_cgroup_memory_limit(memory_limit_raw)
+            memory_current = _cgroup_int(_read_cgroup_text(CGROUP_V1_MEMORY_USAGE))
+
+    # CPU：v2 cpu.max 形如 "400000 100000" 或 "max 100000"
+    cpu_max_raw = _read_cgroup_text(CGROUP_V2_CPU_MAX)
+    if cpu_max_raw is not None:
+        fields = cpu_max_raw.split()
+        if len(fields) >= 2:
+            cpu_cores = _parse_cgroup_cpu_quota(fields[0], fields[1])
+    else:
+        cpu_cores = _parse_cgroup_cpu_quota(
+            _read_cgroup_text(CGROUP_V1_CPU_QUOTA),
+            _read_cgroup_text(CGROUP_V1_CPU_PERIOD),
+        )
 
     return {
-        "memory": {
-            "total": total,
-            "used": used,
-            "available": available,
-            "free": info.get("MemFree", 0),
-            "buffers": buffers,
-            "cached": cached,
-            "percent": used / total * 100 if total else 0.0,
-        },
-        "swap": {
-            "total": swap_total,
-            "used": swap_used,
-            "free": swap_free,
-            "percent": swap_used / swap_total * 100 if swap_total else 0.0,
-        },
+        "memory_limit": memory_limit,
+        "memory_current": memory_current,
+        "cpu_cores": cpu_cores,
     }
+
+
+def apply_cgroup_memory(
+    memory: dict[str, Any], limits: dict[str, Any] | None = None
+) -> dict[str, Any]:
+    """用 cgroup 限额修正 /proc 口径的内存数据（返回新字典，不修改入参）。
+
+    仅当限额有效且不超过宿主机物理内存（``memory["total"]``）时覆盖：
+    total 换成限额，used 换成容器用量，available/percent 按容器口径重算。
+    同时把 /proc 的 free/buffers/cached 清零——它们是宿主机全局口径，
+    与容器限额混在一起会误导读者。
+
+    未覆盖时保留 /proc 数值并标记 ``source="proc"``；覆盖时标记
+    ``source="cgroup"``，便于上层区分数据来源。
+    """
+    result = dict(memory or {})
+    limits = limits or {}
+    try:
+        host_total = int(result.get("total") or 0)
+    except (TypeError, ValueError):
+        host_total = 0
+
+    try:
+        limit = int(limits.get("memory_limit") or 0)
+    except (TypeError, ValueError):
+        limit = 0
+    # 限额大于宿主机物理内存通常意味着未设限（或读到了宿主机的 cgroup），不覆盖
+    if limit <= 0 or (host_total and limit > host_total):
+        result["source"] = "proc"
+        return result
+
+    raw_current = limits.get("memory_current")
+    current = -1
+    if raw_current is not None:
+        try:
+            current = int(raw_current)
+        except (TypeError, ValueError):
+            current = -1
+    if current < 0:
+        # 读不到容器用量时退回 /proc 已用量，并截断到限额以内
+        current = max(int(result.get("used") or 0), 0)
+    current = min(current, limit)
+
+    result["total"] = limit
+    result["used"] = current
+    result["available"] = max(limit - current, 0)
+    result["percent"] = current / limit * 100 if limit else 0.0
+    result["free"] = 0
+    result["buffers"] = 0
+    result["cached"] = 0
+    result["source"] = "cgroup"
+    return result
 
 
 # --------------------------------------------------------------------------- #
@@ -435,17 +605,6 @@ def statvfs_usage(path: str) -> tuple[float, int, int, int]:
     avail = stat.f_bavail * stat.f_frsize
     percent = used / total * 100 if total else 0.0
     return percent, total, used, avail
-
-
-def decode_mount_field(value: str) -> str:
-    """解码 /proc/mounts 中的内核八进制转义（如 040=空格、011=制表符、012=换行、134=反斜杠）。"""
-    return re.sub(r"\\([0-7]{3})", lambda match: chr(int(match.group(1), 8)), value)
-
-
-def sanitize_field(value: str, limit: int = 200) -> str:
-    """清理挂载点 / 设备名中的控制字符与换行，避免破坏文本报告格式。"""
-    cleaned = "".join(char if char.isprintable() else "?" for char in str(value))
-    return cleaned.strip()[:limit]
 
 
 def collect_partitions(disk_path: str = "/") -> list[dict[str, Any]]:
@@ -547,35 +706,10 @@ def collect_partitions(disk_path: str = "/") -> list[dict[str, Any]]:
 def read_disk_io() -> tuple[int, int]:
     """整盘累计读写字节数（不含分区条目，避免重复计数）。
 
-    没有匹配 WHOLE_DISK_RE 的物理整盘时，回退统计 dm-/md/rbd 这类
-    聚合 / 虚拟设备，避免这类主机的磁盘 IO 恒为 0。
+    解析细节（整盘匹配、扇区换算、dm-/md/rbd 回退）见
+    ``parsers.parse_diskstats``；本函数只负责读取 /proc/diskstats。
     """
-    read_bytes = write_bytes = 0
-    fallback_read = fallback_write = 0
-    matched = False
-    for line in read_text(PROC_DISKSTATS).splitlines():
-        fields = line.split()
-        if len(fields) < 10:
-            continue
-        name = fields[2]
-        whole = WHOLE_DISK_RE.match(name)
-        if not whole and not VIRTUAL_DISK_RE.match(name):
-            continue
-        try:
-            read_val = int(fields[5]) * SECTOR_SIZE
-            write_val = int(fields[9]) * SECTOR_SIZE
-        except ValueError:
-            continue
-        if whole:
-            matched = True
-            read_bytes += read_val
-            write_bytes += write_val
-        else:
-            fallback_read += read_val
-            fallback_write += write_val
-    if matched:
-        return read_bytes, write_bytes
-    return fallback_read, fallback_write
+    return parse_diskstats(read_text(PROC_DISKSTATS))
 
 
 # --------------------------------------------------------------------------- #
@@ -591,33 +725,14 @@ def read_net_iface_counters(
 ) -> dict[str, tuple[int, int]]:
     """每块网卡的 (发送, 接收) 累计字节，过滤口径与 ``read_net_counters`` 一致。
 
-    只有显式配置 interface 时才会统计 lo；未配置时始终排除回环网卡，
-    避免 network_interface="lo" 因提前跳过而永远得到 0。
+    解析 / 过滤细节见 ``parsers.parse_net_dev``：显式配置 interface 时
+    不受虚拟网卡过滤影响（lo 也可采集），未配置时始终排除 lo。
+    读取 /proc/net/dev 失败时返回空字典。
     """
-    result: dict[str, tuple[int, int]] = {}
     try:
-        lines = read_text(PROC_NET_DEV).splitlines()[2:]
+        return parse_net_dev(read_text(PROC_NET_DEV), interface, include_virtual)
     except OSError:
-        return result
-    for line in lines:
-        name, _, rest = line.partition(":")
-        name = name.strip()
-        if not name:
-            continue
-        if interface:
-            if name != interface:
-                continue
-        else:
-            if name == "lo":
-                continue
-            if not include_virtual and is_virtual_interface(name):
-                continue
-        fields = rest.split()
-        try:
-            result[name] = (int(fields[8]), int(fields[0]))
-        except (IndexError, ValueError):
-            continue
-    return result
+        return {}
 
 
 def read_net_counters(
@@ -717,7 +832,12 @@ def collect_net_interfaces(
 
 
 def collect_connections() -> dict[str, int]:
-    """网络连接数统计：总数、已建立、监听、TIME_WAIT。"""
+    """网络连接数统计：总数、已建立、监听、TIME_WAIT。
+
+    逐个读取 /proc/net/{tcp,tcp6,udp,udp6}：每个文件的数据行数计入对应
+    协议，``total`` 为四个协议之和；状态位（01/0A/06）只对 tcp / tcp6
+    统计。协议文件的解析见 ``parsers.parse_connection_text``。
+    """
     counts = {
         "tcp": 0,
         "tcp6": 0,
@@ -730,23 +850,15 @@ def collect_connections() -> dict[str, int]:
     }
     for name in ("tcp", "tcp6", "udp", "udp6"):
         try:
-            lines = read_text(f"/proc/net/{name}").splitlines()[1:]
+            rows, states = parse_connection_text(read_text(f"/proc/net/{name}"))
         except OSError:
             continue
-        counts[name] = len(lines)
+        counts[name] = rows
         if not name.startswith("tcp"):
             continue
-        for line in lines:
-            fields = line.split()
-            if len(fields) < 4:
-                continue
-            state = fields[3]
-            if state == "01":
-                counts["established"] += 1
-            elif state == "0A":
-                counts["listen"] += 1
-            elif state == "06":
-                counts["time_wait"] += 1
+        counts["established"] += states["established"]
+        counts["listen"] += states["listen"]
+        counts["time_wait"] += states["time_wait"]
     counts["total"] = counts["tcp"] + counts["tcp6"] + counts["udp"] + counts["udp6"]
     return counts
 
@@ -811,6 +923,10 @@ _user_cache: dict[int, str] = {}
 
 
 def _user_name(uid: int) -> str:
+    # 非 Unix / 无 pwd 模块的环境（如开发机 Windows）无法解析用户名，
+    # 直接退回数字 UID；不写缓存，避免之后 pwd 可用时缓存被污染
+    if pwd is None:
+        return str(uid)
     if uid not in _user_cache:
         try:
             _user_cache[uid] = pwd.getpwuid(uid).pw_name
@@ -1048,6 +1164,36 @@ def _cached_static(
     return dict(value) if isinstance(value, dict) else value
 
 
+# 扩展指标需要执行 nvidia-smi / docker，单次开销可达数百毫秒，而详情报告
+# 可能被频繁触发；给它们一个进程级短缓存，避免每个请求都拉起子进程。
+EXTENDED_CACHE_TTL = 30.0
+_extended_cache: dict[str, tuple[float, Any]] = {}
+
+
+def _cached_extended(
+    name: str, func: Callable[[], Any], ttl: float | None = None
+) -> Any:
+    """按 ``name`` 缓存外部命令结果，TTL 内直接复用。
+
+    ``func`` 抛异常时返回 None 且不写入缓存（下次请求会重试）；
+    缓存的是真值（包括合法的 None，例如未安装 docker），避免反复探测。
+    """
+    if ttl is None:
+        # 运行时读取模块常量，便于测试或上层调整 TTL
+        ttl = EXTENDED_CACHE_TTL
+    now = time.monotonic()
+    hit = _extended_cache.get(name)
+    if hit is not None and now - hit[0] < ttl:
+        return hit[1]
+    try:
+        result = func()
+    except Exception as exc:  # noqa: BLE001 - 外部命令失败不应中断快照
+        logger.debug("扩展指标采集失败 [%s]: %s", name, exc)
+        return None
+    _extended_cache[name] = (now, result)
+    return result
+
+
 def _collect_static(
     errors: _Errors,
     *,
@@ -1072,6 +1218,12 @@ def _collect_static(
     static["cpu_static"] = errors.call(
         "CPU 型号", _cached_static, {}, "cpu_static", collect_cpu_static
     )
+    # cgroup 限额读取很便宜，但决定内存 / CPU 是否改用容器口径，必须每次都读
+    static["cgroup"] = errors.call(
+        "cgroup 限额",
+        read_cgroup_limits,
+        {"memory_limit": None, "memory_current": None, "cpu_cores": None},
+    )
     static["memory"] = errors.call("内存", collect_memory, {"memory": {}, "swap": {}})
     static["load"] = errors.call("负载", collect_load, {"load1": 0.0, "load5": 0.0, "load15": 0.0})
     static["uptime"] = errors.call("运行时长", collect_uptime, (0.0, 0.0))
@@ -1087,20 +1239,30 @@ def _collect_static(
     # 注：network.interfaces 未被任何渲染器展示，采集热路径不再收集网卡列表
     # （collect_net_interfaces 仍保留，供调试与后续接入）。
     collect_extended = deep and extended_metrics
-    static["temperature"] = (
-        errors.call("温度", collect_temperature, None) if collect_extended else None
-    )
-    static["gpu"] = (
-        errors.call("GPU", collect_gpu, None, errors=errors) if collect_extended else None
-    )
-    static["containers"] = (
-        errors.call("容器", collect_containers, None, errors=errors)
-        if collect_extended
-        else None
-    )
-    static["battery"] = (
-        errors.call("电池", collect_battery, None) if collect_extended else None
-    )
+    if collect_extended:
+        # 温度 / 电池只是读 /sys 下的小文件，保持每次实时采集；
+        # GPU / 容器要执行子进程，走 30s 缓存避免频繁触发 nvidia-smi、docker
+        static["temperature"] = errors.call("温度", collect_temperature, None)
+        static["gpu"] = errors.call(
+            "GPU",
+            _cached_extended,
+            None,
+            "gpu",
+            lambda: collect_gpu(errors=errors),
+        )
+        static["containers"] = errors.call(
+            "容器",
+            _cached_extended,
+            None,
+            "containers",
+            lambda: collect_containers(errors=errors),
+        )
+        static["battery"] = errors.call("电池", collect_battery, None)
+    else:
+        static["temperature"] = None
+        static["gpu"] = None
+        static["containers"] = None
+        static["battery"] = None
     return static
 
 
@@ -1172,12 +1334,33 @@ async def collect_snapshot(
     cpu_usage, per_core = compute_cpu_usage(before["cpu_times"], after["cpu_times"])
     cpu_static = static.get("cpu_static") or {}
     cores = cpu_static.get("logical_cores") or os.cpu_count() or 1
+    cgroup_limits = static.get("cgroup") or {}
+
+    cpu_snapshot = {
+        "model": cpu_static.get("model", ""),
+        "logical_cores": cpu_static.get("logical_cores", cores),
+        "physical_cores": cpu_static.get("physical_cores", cores),
+        "mhz": cpu_static.get("mhz", 0.0),
+        "cache_kb": cpu_static.get("cache_kb", 0),
+        "usage": round(cpu_usage, 1),
+        "per_core": [round(item, 1) for item in per_core],
+    }
+    quota_cores = cgroup_limits.get("cpu_cores")
+    if quota_cores:
+        # 只补充配额字段，不改动 logical_cores（它仍表示宿主机逻辑核心数），
+        # 由消费方自行决定展示「配额 2 核 / 宿主机 8 核」这类信息
+        cpu_snapshot["quota_cores"] = quota_cores
 
     load = static.get("load") or {"load1": 0.0, "load5": 0.0, "load15": 0.0}
     load["percent"] = load["load1"] / cores * 100 if cores else 0.0
 
     memory = static.get("memory") or {}
-    mem_total = (memory.get("memory") or {}).get("total", 0)
+    host_memory = memory.get("memory") or {}
+    # /proc 口径在容器内是宿主机数据，若有 cgroup 限额则改写成容器口径
+    memory_section = (
+        apply_cgroup_memory(host_memory, cgroup_limits) if host_memory else {}
+    )
+    mem_total = memory_section.get("total", 0)
 
     net_sent, net_recv = after["net"]
     prev_sent, prev_recv = before["net"]
@@ -1236,17 +1419,9 @@ async def collect_snapshot(
         "interval": elapsed,
         "scope": static.get("scope") or {"mode": "unknown", "label": "未知"},
         "host": static.get("host") or {},
-        "cpu": {
-            "model": cpu_static.get("model", ""),
-            "logical_cores": cpu_static.get("logical_cores", cores),
-            "physical_cores": cpu_static.get("physical_cores", cores),
-            "mhz": cpu_static.get("mhz", 0.0),
-            "cache_kb": cpu_static.get("cache_kb", 0),
-            "usage": round(cpu_usage, 1),
-            "per_core": [round(item, 1) for item in per_core],
-        },
+        "cpu": cpu_snapshot,
         "load": load,
-        "memory": memory.get("memory", {}),
+        "memory": memory_section,
         "swap": memory.get("swap", {}),
         "partitions": static["partitions"],
         "disk_io": {
