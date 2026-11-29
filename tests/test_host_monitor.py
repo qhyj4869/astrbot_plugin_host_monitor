@@ -147,10 +147,11 @@ def sample_snapshot() -> dict:
 
 
 class ReportTests(unittest.TestCase):
-    def test_compact_uses_listen_count_and_scope(self) -> None:
+    def test_compact_uses_total_connections_and_scope(self) -> None:
         report = textreports.build_compact_report(sample_snapshot())
-        self.assertIn("网络连接:7个", report)
-        self.assertNotIn("网络连接:99个", report)
+        self.assertIn("网络连接:99个", report)
+        self.assertNotIn("网络连接:7个", report)
+        self.assertIn("网络速率:上传", report)
         self.assertIn("数据范围:宿主机（KVM 虚拟机）", report)
 
     def test_detail_includes_configured_disk_path(self) -> None:
