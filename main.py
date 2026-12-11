@@ -1,6 +1,6 @@
-"""AstrBot 主机状态插件。
+"""AstrBot 服务状态插件。
 
-`/服务器状态` 输出概览，`/主机详情` 输出详情，`/主机诊断` 输出插件自检信息。
+`/服务器状态` 输出概览，`/服务详情` 输出详情，`/服务诊断` 输出插件自检信息。
 数据从本机 /proc、/sys 等路径读取，默认输出图片，失败时改为文本。
 """
 
@@ -36,7 +36,7 @@ DATA_DIR = os.path.join(PLUGIN_DIR, "data")
 RENDER_CALL_TIMEOUT = 90.0  # 单次图片渲染的整体超时（含浏览器启动），超时回退文本
 COMMAND_COOLDOWN = 5.0  # 同一发送者两条命令的最小请求间隔（秒），纯内存冷却，不进配置
 RENDER_CONCURRENCY = 1  # 同时只跑一张图；渲染繁忙时后续请求直接回退文本
-PLUGIN_VERSION_FALLBACK = "2.1.0"  # metadata.yaml 读不到时的兜底版本
+PLUGIN_VERSION_FALLBACK = "2.2.0"  # metadata.yaml 读不到时的兜底版本
 
 
 def _read_plugin_version() -> str:
@@ -95,10 +95,15 @@ _SECTION_LABELS = {
     "system": "系统",
     "resource": "资源",
     "disk": "磁盘",
+    "container": "容器",
     "network": "网络",
     "process": "进程",
     "errors": "错误",
 }
+
+
+# 图片模式不可用时，在文字报告顶部给出的提示
+BROWSER_MISSING_NOTICE = "未检测到 chrome-headless-shell，自动转为文字模式发送"
 
 
 def _unsupported_platform_message(system: str) -> str:
@@ -110,7 +115,7 @@ def _unsupported_platform_message(system: str) -> str:
         return ""
     return (
         f"本插件仅支持 Linux 系统（当前：{system or '未知'}），"
-        "无法读取主机状态。"
+        "无法读取服务状态。"
     )
 
 
@@ -122,9 +127,8 @@ def _format_diagnostics(
     allowed_users: int,
     sample_interval: float,
     disk_path: str,
-    network_interface: str,
+    network_rate_unit: str,
     cache_ttl: float,
-    extended_metrics: bool,
     top_n: int,
     max_partitions: int,
     sections: dict[str, bool],
@@ -136,6 +140,7 @@ def _format_diagnostics(
 ) -> str:
     """把诊断值拼成纯文本报告；本函数不读配置、不碰全局状态。"""
     mode_text = "图片" if render_mode == "image" else "文本"
+    rate_text = "Mbps" if network_rate_unit == "mbps" else "MiB/s"
     section_text = " / ".join(
         f"{_SECTION_LABELS.get(key, key)} {'开' if enabled else '关'}"
         for key, enabled in sections.items()
@@ -148,16 +153,15 @@ def _format_diagnostics(
         collect_text = f"{elapsed_ms:.1f} ms"
     error_text = "；".join(str(item) for item in errors) if errors else "无"
     lines = [
-        "【主机状态插件诊断】",
+        "【服务状态插件诊断】",
         f"插件版本：{version}",
         f"输出方式：{mode_text}（{render_mode}）",
         f"仅管理员：{'是' if admin_only else '否'}",
         f"授权用户：{allowed_users} 人",
         f"采样间隔：{sample_interval:g} 秒",
         f"磁盘路径：{disk_path}",
-        f"监控网卡：{network_interface or '全部物理网卡'}",
+        f"网络速率单位：{rate_text}",
         f"快照缓存：{cache_ttl:g} 秒",
-        f"扩展指标：{'开' if extended_metrics else '关'}",
         f"进程排行：{top_n}",
         f"分区上限：{max_partitions}",
         f"显示分区：{section_text}",
@@ -176,11 +180,11 @@ def _format_diagnostics(
 @register(
     "astrbot_plugin_host_monitor",
     "local",
-    "查看 Linux 主机状态",
+    "查看 Linux 服务状态",
     PLUGIN_VERSION,
 )
 class HostMonitorPlugin(Star):
-    """主机状态插件。"""
+    """服务状态插件。"""
 
     def __init__(self, context: Context, config: AstrBotConfig | None = None):
         super().__init__(context)
@@ -194,9 +198,9 @@ class HostMonitorPlugin(Star):
         self._render_sem = asyncio.Semaphore(RENDER_CONCURRENCY)
 
         logger.info(
-            f"主机状态插件 v{PLUGIN_VERSION} 已加载"
+            f"服务状态插件 v{PLUGIN_VERSION} 已加载"
             f"（采样间隔 {self.sample_interval}s，磁盘 {self.disk_path}，"
-            f"网卡 {self.network_interface or '全部物理网卡'}，"
+            f"速率单位 {'Mbps' if self.network_rate_unit == 'mbps' else 'MiB/s'}，"
             f"输出 {'图片' if self.render_mode == 'image' else '文本'}）"
         )
 
@@ -211,10 +215,10 @@ class HostMonitorPlugin(Star):
         # 这样不重载插件也能让新配置生效。
         cfg = self.config
         self.disk_path = str(cfg.get("disk_path") or "/")
-        self.network_interface = str(cfg.get("network_interface") or "").strip()
         self.sample_interval = min(max(_safe_float(cfg.get("cpu_sample_interval", 0.5), 0.5), 0.1), 5.0)
-        self.include_virtual = _safe_bool(cfg.get("include_virtual_interfaces", False), False)
-        self.top_n = min(max(_safe_int(cfg.get("top_n", 5), 5), 1), 30)
+        rate_unit = str(cfg.get("network_rate_unit", "MiB/s")).strip().lower()
+        self.network_rate_unit = "mbps" if rate_unit in ("mbps", "mb", "mbps/s") else "mib"
+        self.top_n = min(max(_safe_int(cfg.get("top_n", 5), 5), 1), 10)
         self.max_partitions = min(max(_safe_int(cfg.get("max_partitions", 8), 8), 1), 64)
         sort_key = str(cfg.get("process_sort_key", "cpu")).strip().lower()
         self.process_sort_key = "memory" if sort_key == "memory" else "cpu"
@@ -225,6 +229,7 @@ class HostMonitorPlugin(Star):
             "system": _safe_bool(cfg.get("show_system", True), True),
             "resource": _safe_bool(cfg.get("show_resource", True), True),
             "disk": _safe_bool(cfg.get("show_disk", True), True),
+            "container": _safe_bool(cfg.get("show_container", True), True),
             "network": _safe_bool(cfg.get("show_network", True), True),
             "process": _safe_bool(cfg.get("show_process", True), True),
             "errors": _safe_bool(cfg.get("show_errors", True), True),
@@ -234,19 +239,11 @@ class HostMonitorPlugin(Star):
         if isinstance(allowed_users, str):
             allowed_users = [item.strip() for item in allowed_users.split(",") if item.strip()]
         self.allowed_users = {str(item).strip() for item in (allowed_users or []) if str(item).strip()}
-        self.extended_metrics = _safe_bool(cfg.get("extended_metrics", False), False)
         self.cache_ttl = min(max(_safe_float(cfg.get("snapshot_cache_ttl", 1.5), 1.5), 0.0), 30.0)
-        if self.network_interface and not os.path.exists(
-            os.path.join("/sys/class/net", self.network_interface)
-        ):
-            logger.warning(
-                "主机状态：配置的网卡 %s 不存在，网络速率将显示为 0",
-                self.network_interface,
-            )
         logger.info(
-            f"主机状态：配置已（重）加载（输出 {'图片' if self.render_mode == 'image' else '文本'}，"
+            f"服务状态：配置已（重）加载（输出 {'图片' if self.render_mode == 'image' else '文本'}，"
             f"采样间隔 {self.sample_interval}s，磁盘 {self.disk_path}，"
-            f"网卡 {self.network_interface or '全部物理网卡'}，"
+            f"速率单位 {'Mbps' if self.network_rate_unit == 'mbps' else 'MiB/s'}，"
             f"快照缓存 {self.cache_ttl}s，仅管理员 {self.admin_only}）"
         )
 
@@ -292,13 +289,10 @@ class HostMonitorPlugin(Star):
         return await collect_snapshot(
             interval=self.sample_interval,
             disk_path=self.disk_path,
-            interface=self.network_interface,
             top_n=self.top_n,
             process_sort_key=self.process_sort_key,
             process_mode=process_mode,
             include_deep=include_deep,
-            extended_metrics=self.extended_metrics,
-            include_virtual_interfaces=self.include_virtual,
         )
 
     async def _get_snapshot(
@@ -325,6 +319,7 @@ class HostMonitorPlugin(Star):
             max_partitions=self.max_partitions,
             disk_path=self.disk_path,
             sections=self.sections,
+            network_rate_unit=self.network_rate_unit,
         )
 
     async def _render_image(self, snapshot: dict[str, Any], kind: str) -> str | None:
@@ -334,13 +329,15 @@ class HostMonitorPlugin(Star):
         # 已有渲染占着名额时立刻回退文本，不排队等 Chromium；
         # 文本模式在上一行就返回，完全不碰信号量。
         if self._render_sem.locked():
-            logger.info("主机状态：图片渲染正忙，%s 先回退纯文本", kind)
+            logger.info("服务状态：图片渲染正忙，%s 先回退纯文本", kind)
             return None
         try:
             # async with 保证超时 / 异常 / 取消等所有路径都能释放信号量
             async with self._render_sem:
                 if kind == "compact":
-                    html_text = build_compact_html(snapshot)
+                    html_text = build_compact_html(
+                        snapshot, network_rate_unit=self.network_rate_unit
+                    )
                 else:
                     html_text = build_detail_html(
                         snapshot,
@@ -349,6 +346,7 @@ class HostMonitorPlugin(Star):
                         max_partitions=self.max_partitions,
                         disk_path=self.disk_path,
                         sections=self.sections,
+                        network_rate_unit=self.network_rate_unit,
                     )
                 # 详情图限制最大高度，紧凑图保持整页截图
                 max_height = MAX_IMAGE_HEIGHT if kind != "compact" else None
@@ -361,27 +359,35 @@ class HostMonitorPlugin(Star):
                 )
         except TimeoutError:
             logger.warning(
-                f"主机状态：{kind} 图片渲染超时（>{RENDER_CALL_TIMEOUT:.0f}s），回退纯文本"
+                f"服务状态：{kind} 图片渲染超时（>{RENDER_CALL_TIMEOUT:.0f}s），回退纯文本"
             )
             return None
         except Exception as exc:  # noqa: BLE001 - 渲染异常一律回退文本
-            logger.warning(f"主机状态：{kind} 图片渲染异常，回退纯文本: {exc}")
+            logger.warning(f"服务状态：{kind} 图片渲染异常，回退纯文本: {exc}")
             return None
         if not path:
             # 错误取自 render() 持锁期间算好的返回值，不用 last_error（有竞态）
             logger.warning(
-                f"主机状态：{kind} 图片渲染失败，回退纯文本（{render_error}）"
+                f"服务状态：{kind} 图片渲染失败，回退纯文本（{render_error}）"
             )
         return path
+
+    def _with_fallback_notice(self, text: str) -> str:
+        """图片模式因缺少浏览器而回退时，在报告顶部加一行提示。"""
+        if self.render_mode == "image" and getattr(
+            self._renderer, "missing_browser", False
+        ):
+            return f"{BROWSER_MISSING_NOTICE}\n{text}"
+        return text
 
     # ------------------------------------------------------------------ #
     # 指令：紧凑状态报告
     # ------------------------------------------------------------------ #
-    @filter.command("服务器状态", alias={"主机状态", "serverstatus"})
+    @filter.command("服务器状态", alias={"服务状态", "serverstatus"})
     async def host_status(self, event: AstrMessageEvent):
         """查看服务器状态。"""
         if not self._allowed(event):
-            yield event.plain_result("无权查看主机状态。")
+            yield event.plain_result("无权查看服务状态。")
             return
         self._reload_settings()  # WebUI 保存的配置即时生效
         unsupported = _unsupported_platform_message(platform.system())
@@ -392,7 +398,7 @@ class HostMonitorPlugin(Star):
             yield event.plain_result("请求太频繁，请稍后再试。")
             return
         if not self.admin_only:  # 开放模式下留一条审计日志
-            logger.info("主机状态：用户 %s 查询了 %s", event.get_sender_id(), "概览")
+            logger.info("服务状态：用户 %s 查询了 %s", event.get_sender_id(), "概览")
         try:
             snapshot = await self._get_snapshot(include_deep=False, process_mode="count")
         except Exception as exc:  # noqa: BLE001 - 兜底，避免采集异常导致插件不可用
@@ -404,20 +410,22 @@ class HostMonitorPlugin(Star):
             yield event.image_result(image_path)
             return
         try:
-            text = build_compact_report(snapshot)
+            text = build_compact_report(
+                snapshot, network_rate_unit=self.network_rate_unit
+            )
         except Exception:  # noqa: BLE001 - 文本回退也不能把命令弄崩
             logger.error("生成纯文本状态报告失败", exc_info=True)
             text = "生成状态报告失败，请查看 AstrBot 日志。"
-        yield event.plain_result(text)
+        yield event.plain_result(self._with_fallback_notice(text))
 
     # ------------------------------------------------------------------ #
     # 指令：状态详情
     # ------------------------------------------------------------------ #
-    @filter.command("主机详情", alias={"详细状态", "hostdetail"})
+    @filter.command("服务详情", alias={"主机详情", "详细状态", "hostdetail"})
     async def host_detail(self, event: AstrMessageEvent):
         """查看服务器详情。"""
         if not self._allowed(event):
-            yield event.plain_result("无权查看主机状态。")
+            yield event.plain_result("无权查看服务状态。")
             return
         self._reload_settings()  # WebUI 保存的配置即时生效
         unsupported = _unsupported_platform_message(platform.system())
@@ -428,12 +436,12 @@ class HostMonitorPlugin(Star):
             yield event.plain_result("请求太频繁，请稍后再试。")
             return
         if not self.admin_only:  # 开放模式下留一条审计日志
-            logger.info("主机状态：用户 %s 查询了 %s", event.get_sender_id(), "详情")
+            logger.info("服务状态：用户 %s 查询了 %s", event.get_sender_id(), "详情")
         try:
             snapshot = await self._get_snapshot(include_deep=True, process_mode="details")
         except Exception as exc:  # noqa: BLE001
-            logger.error(f"采集主机详情失败: {exc}", exc_info=True)
-            yield event.plain_result("读取主机详情失败，请查看 AstrBot 日志。")
+            logger.error(f"采集服务详情失败: {exc}", exc_info=True)
+            yield event.plain_result("读取服务详情失败，请查看 AstrBot 日志。")
             return
         image_path = await self._render_image(snapshot, "detail")
         if image_path:
@@ -444,16 +452,16 @@ class HostMonitorPlugin(Star):
         except Exception:  # noqa: BLE001 - 文本回退也不能把命令弄崩
             logger.error("生成纯文本详情报告失败", exc_info=True)
             text = "生成状态详情失败，请查看 AstrBot 日志。"
-        yield event.plain_result(text)
+        yield event.plain_result(self._with_fallback_notice(text))
 
     # ------------------------------------------------------------------ #
     # 指令：插件诊断（仅管理员，不计入限流）
     # ------------------------------------------------------------------ #
-    @filter.command("主机诊断", alias={"hostdiag"})
+    @filter.command("服务诊断", alias={"主机诊断", "hostdiag"})
     async def host_diagnostics(self, event: AstrMessageEvent):
         """输出配置、渲染器状态和一次真实采集的耗时，便于排查问题。"""
         if not self._allowed(event):
-            yield event.plain_result("无权查看主机状态。")
+            yield event.plain_result("无权查看服务状态。")
             return
         self._reload_settings()  # 诊断应当反映当前生效的配置
         unsupported = _unsupported_platform_message(platform.system())
@@ -461,7 +469,7 @@ class HostMonitorPlugin(Star):
             yield event.plain_result(unsupported)
             return
         if not self.admin_only:  # 开放模式下留一条审计日志
-            logger.info("主机状态：用户 %s 查询了 %s", event.get_sender_id(), "诊断")
+            logger.info("服务状态：用户 %s 查询了 %s", event.get_sender_id(), "诊断")
         elapsed_ms: float | None = None
         errors: list[str] = []
         collect_error: str | None = None
@@ -473,7 +481,7 @@ class HostMonitorPlugin(Star):
             errors = list(snapshot.get("errors") or [])
         except Exception as exc:  # noqa: BLE001 - 采集失败也要把诊断结果发出去
             collect_error = f"{type(exc).__name__}: {exc}"
-            logger.error("主机诊断：采集失败: %s", exc, exc_info=True)
+            logger.error("服务诊断：采集失败: %s", exc, exc_info=True)
         text = _format_diagnostics(
             version=PLUGIN_VERSION,
             render_mode=self.render_mode,
@@ -481,9 +489,8 @@ class HostMonitorPlugin(Star):
             allowed_users=len(self.allowed_users),
             sample_interval=self.sample_interval,
             disk_path=self.disk_path,
-            network_interface=self.network_interface,
+            network_rate_unit=self.network_rate_unit,
             cache_ttl=self.cache_ttl,
-            extended_metrics=self.extended_metrics,
             top_n=self.top_n,
             max_partitions=self.max_partitions,
             sections=self.sections,
@@ -500,5 +507,5 @@ class HostMonitorPlugin(Star):
         try:
             await self._renderer.close()
         except Exception as exc:  # noqa: BLE001 - 释放失败不应阻塞卸载
-            logger.warning(f"主机状态：释放图片渲染器失败: {exc}")
+            logger.warning(f"服务状态：释放图片渲染器失败: {exc}")
         await super().terminate()

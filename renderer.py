@@ -1,4 +1,4 @@
-"""主机状态图片渲染（Playwright + Chromium）。
+"""服务状态图片渲染（Playwright + Chromium）。
 
 `render_mode=image` 时使用。渲染失败返回 (None, 错误信息)，由调用方改为发送文本。
 """
@@ -14,13 +14,14 @@ from typing import Any
 
 from .collector import (
     format_duration,
+    format_network_rate,
     format_uptime_dhms,
     human_bytes,
     human_rate,
 )
-from .textreports import DEFAULT_PARTITION_MOUNTS, os_version, storage_totals
+from .textreports import DEFAULT_PARTITION_MOUNTS, DEVELOPER_LINE, os_version, storage_totals
 
-TITLE = "主机状态"
+TITLE = "服务状态"
 IMAGE_DIRNAME = "images"
 KEEP_IMAGES = 40  # 最多保留多少张渲染出的卡片图
 MAX_IMAGE_AGE = 24 * 3600  # 超过一天的图片会被清理
@@ -28,7 +29,7 @@ LAUNCH_TIMEOUT = 30.0  # 首次启动浏览器（含下载/解压）的等待上
 RENDER_TIMEOUT = 25.0  # 单张图片的渲染上限
 VIEWPORT_WIDTH = 760
 DEVICE_SCALE = 2  # 2 倍图，手机上不糊
-# 详情页可能很长（分区、进程、扩展指标一多就会很高）。整页截图在手机上
+# 详情页可能很长（分区、进程、容器信息一多就会很高）。整页截图在手机上
 # 需要不停上下滑动，所以把图片高度裁到 2400 CSS 像素以内，保证一张图
 # 大致能在一两屏内看完；超出部分由裁剪舍弃（不缩放，避免文字变糊）。
 MAX_IMAGE_HEIGHT = 2400
@@ -141,6 +142,15 @@ body {
 }
 .block .rows { margin-top: 6px; }
 .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+.foot {
+  margin-top: 18px;
+  padding-top: 12px;
+  border-top: 1px solid #e2e6ec;
+  text-align: center;
+  font-size: 12px;
+  color: #8b93a1;
+  letter-spacing: 1px;
+}
 """
 _CSS = _CSS.replace("__WIDTH__", str(VIEWPORT_WIDTH)).replace("__FONT__", _FONT_STACK)
 
@@ -215,7 +225,8 @@ def _page(title: str, stamp: str, body: str) -> str:
         f"<style>{_CSS}</style></head><body><div class=\"card\">"
         f'<div class="head"><h1>{_esc(title)}</h1>'
         f'<span class="time">{_esc(stamp)}</span></div>'
-        f"{body}</div></body></html>"
+        f"{body}<div class=\"foot\">{_esc(DEVELOPER_LINE)}</div>"
+        "</div></body></html>"
     )
 
 
@@ -227,16 +238,12 @@ def _cpu_core_text(cpu: dict[str, Any]) -> str:
     freq = f" / {cpu['mhz'] / 1000:.2f}GHz" if cpu.get("mhz") else ""
     if cpu.get("physical_cores") and cpu["physical_cores"] != cpu.get("logical_cores"):
         return f"{cpu['physical_cores']} 物理核 / {cpu['logical_cores']} 线程{freq}"
-    return f"{cpu.get('logical_cores', 0)} 核{freq}"
+    return f"{cpu.get('logical_cores', 0)} 核心{freq}"
 
 
-def _hardware_text(host: dict[str, Any]) -> str:
-    hardware = " ".join(
-        part for part in (host.get("vendor"), host.get("product")) if part
-    ).strip()
-    if host.get("virtualization"):
-        hardware = f"{hardware}（{host['virtualization']}）".strip()
-    return hardware
+def _virtualization_text(host: dict[str, Any]) -> str:
+    """虚拟架构只输出平台名称；未检测到虚拟化时按物理机展示。"""
+    return host.get("virtualization") or "物理机"
 
 
 def _clock(ts: float | None = None) -> str:
@@ -246,7 +253,9 @@ def _clock(ts: float | None = None) -> str:
 # --------------------------------------------------------------------------- #
 # 1. 状态概览卡片（/服务器状态）
 # --------------------------------------------------------------------------- #
-def build_compact_html(snapshot: dict[str, Any]) -> str:
+def build_compact_html(
+    snapshot: dict[str, Any], *, network_rate_unit: str = "mib"
+) -> str:
     cpu = snapshot.get("cpu") or {}
     host = snapshot.get("host") or {}
     load = snapshot.get("load") or {}
@@ -261,7 +270,7 @@ def build_compact_html(snapshot: dict[str, Any]) -> str:
     tiles = "".join(
         [
             _tile(
-                "CPU使用",
+                "CPU利用",
                 cpu.get("usage", 0.0),
                 f"{cpu.get('logical_cores', 0)} 核心",
             ),
@@ -290,6 +299,8 @@ def build_compact_html(snapshot: dict[str, Any]) -> str:
 
     rows = "".join(
         [
+            _row("系统版本", os_version(snapshot)),
+            _row("内核版本", host.get("kernel") or "未知"),
             _row(
                 "运行负载",
                 "{percent:.0f}% ({l1:.2f}，{l5:.2f}，{l15:.2f})".format(
@@ -299,22 +310,21 @@ def build_compact_html(snapshot: dict[str, Any]) -> str:
                     l15=load.get("load15", 0.0),
                 ),
             ),
-            _row("系统版本", os_version(snapshot)),
-            _row("内核版本", host.get("kernel") or "未知"),
             _row("CPU型号", cpu.get("model") or "未知处理器", mono=True),
             _row(
-                "累计流量",
-                f"{human_bytes(network.get('sent', 0))}/"
-                f"{human_bytes(network.get('received', 0))}",
+                "网络流量",
+                f"上传 {human_bytes(network.get('sent', 0))}　"
+                f"下载 {human_bytes(network.get('received', 0))}",
             ),
             _row(
                 "网络速率",
-                f"上传 {human_rate(network.get('upload_rate', 0.0))}　"
-                f"下载 {human_rate(network.get('download_rate', 0.0))}",
+                f"上传 {format_network_rate(network.get('upload_rate', 0.0), network_rate_unit)}　"
+                f"下载 {format_network_rate(network.get('download_rate', 0.0), network_rate_unit)}",
             ),
             _row("运行进程", f"{processes.get('processes', 0)}个"),
             _row("网络连接", f"{connections.get('total', 0)}个"),
-            _row("数据范围", (snapshot.get("scope") or {}).get("label", "未知")),
+            _row("运行环境", (snapshot.get("scope") or {}).get("label", "未知")),
+            _row("当前时间", _clock()),
             _row("开机时长", format_uptime_dhms(snapshot.get("uptime", 0.0))),
         ]
     )
@@ -333,27 +343,21 @@ def _system_rows(snapshot: dict[str, Any]) -> list[str]:
     boot_text = _clock(boot_time) if boot_time else "未知"
 
     rows = [
-        _row("数据范围", (snapshot.get("scope") or {}).get("label", "未知")),
-        _row("操作系统", host.get("os") or "未知"),
+        _row("运行环境", (snapshot.get("scope") or {}).get("label", "未知")),
+        _row("系统版本", host.get("os") or "未知"),
         _row(
             "内核版本",
             f"{host.get('kernel') or '未知'}（{host.get('arch') or '未知架构'}）",
         ),
         _row(
-            "处理器",
+            "CPU型号",
             f"{cpu.get('model') or '未知处理器'} · {_cpu_core_text(cpu)}",
             mono=True,
         ),
+        _row("虚拟架构", _virtualization_text(host)),
     ]
-    hardware = _hardware_text(host)
-    if hardware:
-        rows.append(_row("硬件", hardware))
-    rows.append(
-        _row(
-            "运行时长",
-            f"{format_duration(snapshot.get('uptime', 0.0))}（开机于 {boot_text}）",
-        )
-    )
+    rows.append(_row("运行时间", format_duration(snapshot.get("uptime", 0.0))))
+    rows.append(_row("启动时间", boot_text))
     rows.append(_row("系统时间", _clock()))
     return rows
 
@@ -369,10 +373,10 @@ def _resource_tiles(snapshot: dict[str, Any]) -> str:
         mem_sub += f"（可用 {human_bytes(memory.get('available', 0))}）"
     return "".join(
         [
-            _tile("CPU", cpu.get("usage", 0.0), f"{cpu.get('logical_cores', 0)} 核心"),
-            _tile("内存", memory.get("percent", 0.0), mem_sub),
+            _tile("CPU利用", cpu.get("usage", 0.0), f"{cpu.get('logical_cores', 0)} 核心"),
+            _tile("运行内存", memory.get("percent", 0.0), mem_sub),
             _tile(
-                "SWAP",
+                "虚拟内存",
                 swap.get("percent", 0.0) if swap.get("total") else None,
                 _pair(swap.get("used", 0), swap.get("total", 0))
                 if swap.get("total")
@@ -399,14 +403,14 @@ def _disk_rows(
         fstype = item.get("fstype") or "-"
         rows.append(
             _row(
-                f"{item['mountpoint']}（{fstype}）",
+                f"{item['device']} → 被挂载到 {item['mountpoint']}（{fstype}）",
                 f"{item['percent']:.0f}%　{human_bytes(item['used'])}/"
                 f"{human_bytes(item['total'])}",
             )
         )
         rows.append(
             '<div class="row" style="padding-top:0;border-bottom:1px dashed #e6eaef">'
-            f'<span class="k mono">{_esc(item.get("device") or "-")}</span>'
+            f'<span class="k">{_esc(item.get("mountpoint") or "-")}</span>'
             f'<span style="flex:1;margin:0 12px">{_bar(item["percent"])}</span></div>'
         )
     if len(partitions) > max_partitions:
@@ -414,82 +418,62 @@ def _disk_rows(
     rows.append(
         _row(
             "磁盘 IO",
-            f"读 {human_rate(disk_io.get('read_rate', 0.0))}　"
-            f"写 {human_rate(disk_io.get('write_rate', 0.0))}　"
-            f"（累计 读 {human_bytes(disk_io.get('total_read', 0))} / "
-            f"写 {human_bytes(disk_io.get('total_write', 0))}）",
+            f"读取 {human_rate(disk_io.get('read_rate', 0.0))}　"
+            f"写入 {human_rate(disk_io.get('write_rate', 0.0))}　"
+            f"（累计 读取 {human_bytes(disk_io.get('total_read', 0))} / "
+            f"写入 {human_bytes(disk_io.get('total_write', 0))}）",
         )
     )
     return rows
 
 
-def _network_rows(snapshot: dict[str, Any]) -> list[str]:
+def _network_rows(
+    snapshot: dict[str, Any], network_rate_unit: str = "mib"
+) -> list[str]:
     network = snapshot.get("network") or {}
     connections = snapshot.get("connections") or {}
     rows = [
         _row(
             "累计流量",
-            f"↑ {human_bytes(network.get('sent', 0))}　"
-            f"↓ {human_bytes(network.get('received', 0))}",
+            f"上传 {human_bytes(network.get('sent', 0))}　"
+            f"下载 {human_bytes(network.get('received', 0))}",
         ),
         _row(
             "当前速率",
-            f"↑ {human_rate(network.get('upload_rate', 0.0))}　"
-            f"↓ {human_rate(network.get('download_rate', 0.0))}",
+            f"上传 {format_network_rate(network.get('upload_rate', 0.0), network_rate_unit)}　"
+            f"下载 {format_network_rate(network.get('download_rate', 0.0), network_rate_unit)}",
         ),
     ]
     if connections:
         rows.append(
             _row(
-                "连接数",
+                "连接数量",
                 f"{connections.get('total', 0)} 个（TCP {connections.get('tcp', 0)}"
-                f" / UDP {connections.get('udp', 0)}；已建立 "
-                f"{connections.get('established', 0)} / 监听 "
-                f"{connections.get('listen', 0)} / TIME_WAIT "
+                f" / UDP {connections.get('udp', 0)}；已经建立 "
+                f"{connections.get('established', 0)} / 正在监听 "
+                f"{connections.get('listen', 0)} / 时间等待 "
                 f"{connections.get('time_wait', 0)}）",
             )
         )
     return rows
 
 
-def _extended_rows(snapshot: dict[str, Any]) -> list[str]:
-    """将可选扩展指标转换为图片报告行。"""
-    rows: list[str] = []
-    temperature = snapshot.get("temperature") or {}
-    if temperature:
-        hottest = temperature.get("hottest") or {}
-        rows.append(
-            _row(
-                "温度",
-                f"{hottest.get('celsius', 0):.1f}°C（{hottest.get('label', '未知传感器')}，"
-                f"平均 {temperature.get('average', 0):.1f}°C）",
-            )
-        )
-    for index, gpu in enumerate(snapshot.get("gpu") or [], start=1):
-        rows.append(
-            _row(
-                f"GPU {index}",
-                f"{gpu.get('name', 'NVIDIA GPU')}　占用 {gpu.get('utilization', 0):.0f}%　"
-                f"温度 {gpu.get('temperature', 0):.0f}°C　"
-                f"显存 {human_bytes(gpu.get('memory_used', 0))}/"
-                f"{human_bytes(gpu.get('memory_total', 0))}",
-            )
-        )
-    containers = snapshot.get("containers") or {}
-    if containers:
-        rows.append(
-            _row(
-                "Docker",
-                f"运行 {containers.get('running', 0)} / 总计 {containers.get('total', 0)}，"
-                f"停止 {containers.get('stopped', 0)}",
-            )
-        )
-    battery = snapshot.get("battery") or {}
-    if battery:
-        rows.append(
-            _row("电池", f"{battery.get('percent', 0)}%　{battery.get('status') or '未知状态'}")
-        )
-    return rows
+def _container_rows(snapshot: dict[str, Any]) -> list[str]:
+    """容器数量与 Docker 虚拟网络；插件自身在容器内时输出不存在值。"""
+    containers = snapshot.get("containers")
+    if not containers:
+        return [_row("容器数量", "未知"), _row("虚拟网桥", "未知")]
+    if containers.get("in_container"):
+        return [_row("容器数量", "不存在值"), _row("虚拟网桥", "不存在值")]
+    total_text = (
+        f"{containers.get('total', 0)}个"
+        if containers.get("available")
+        else "未检测到 Docker"
+    )
+    return [
+        _row("容器数量", total_text),
+        _row("虚拟网桥", f"{containers.get('networks', 0)}个"),
+    ]
 
 
 def _process_rows(
@@ -511,7 +495,7 @@ def _process_rows(
             _row(
                 f"{index}. {item.get('name', '?')}",
                 f"CPU {item.get('cpu_percent', 0.0):.1f}%　"
-                f"内存 {human_bytes(item.get('memory', 0))}"
+                f"RAM {human_bytes(item.get('memory', 0))}"
                 f"（{item.get('memory_percent', 0.0):.1f}%）",
                 mono=True,
             )
@@ -527,6 +511,7 @@ def build_detail_html(
     max_partitions: int = 8,
     disk_path: str = "/",
     sections: dict[str, bool] | None = None,
+    network_rate_unit: str = "mib",
 ) -> str:
     sections = sections or {}
     blocks: list[str] = []
@@ -535,12 +520,24 @@ def build_detail_html(
         blocks.append(_block("【系统信息】", _system_rows(snapshot)))
     if sections.get("resource", True):
         cpu = snapshot.get("cpu") or {}
-        rows = []
+        load = snapshot.get("load") or {}
+        rows = [
+            _row(
+                "系统负载",
+                "{percent:.0f}% ({l1:.2f} / {l5:.2f} / {l15:.2f})".format(
+                    percent=load.get("percent", 0.0),
+                    l1=load.get("load1", 0.0),
+                    l5=load.get("load5", 0.0),
+                    l15=load.get("load15", 0.0),
+                ),
+            )
+        ]
         per_core = cpu.get("per_core") or []
         if per_core:
-            rows.append(
-                _row("各核心", " ".join(f"{value:.0f}%" for value in per_core[:16]))
-            )
+            shown = " ".join(f"{value:.0f}%" for value in per_core[:8])
+            if len(per_core) > 8:
+                shown += f" …共{len(per_core)}核"
+            rows.append(_row("各核心值", shown))
         blocks.append(
             f'<div class="block"><h2>【资源概览】</h2>'
             f'<div class="tiles" style="margin-top:12px">'
@@ -553,11 +550,12 @@ def build_detail_html(
             snapshot, mounts=mounts, max_partitions=max(1, max_partitions)
         )
         blocks.append(_block("【磁盘分区】", rows))
-    extended_rows = _extended_rows(snapshot)
-    if extended_rows:
-        blocks.append(_block("【扩展指标】", extended_rows))
+    if sections.get("container", True):
+        blocks.append(_block("【容器信息】", _container_rows(snapshot)))
     if sections.get("network", True):
-        blocks.append(_block("【网络统计】", _network_rows(snapshot)))
+        blocks.append(
+            _block("【网络统计】", _network_rows(snapshot, network_rate_unit))
+        )
     if sections.get("process", True):
         blocks.append(
             _block("【进程信息】", _process_rows(snapshot, top_n, process_sort_key))
@@ -586,6 +584,7 @@ class ImageRenderer:
     def __init__(self, out_dir: str):
         self.out_dir = out_dir
         self.last_error: str | None = None
+        self.missing_browser = False  # Playwright / chrome-headless-shell 未安装
         self._playwright = None
         self._browser = None
         self._lock = asyncio.Lock()
@@ -651,6 +650,7 @@ class ImageRenderer:
             from playwright.async_api import async_playwright
         except Exception as exc:  # noqa: BLE001 - 未安装 playwright
             self._launch_failed = True
+            self.missing_browser = True
             self._retry_after = time.monotonic() + LAUNCH_RETRY_COOLDOWN
             raise RuntimeError(f"未安装 playwright（{type(exc).__name__}: {exc}）") from exc
 
@@ -665,6 +665,7 @@ class ImageRenderer:
                         if executable:
                             kwargs["executable_path"] = executable
                         self._browser = await self._playwright.chromium.launch(**kwargs)
+                        self.missing_browser = False
                         self._last_used = time.monotonic()
                         self._schedule_idle_close()
                         return self._browser
@@ -674,6 +675,14 @@ class ImageRenderer:
 
             self._launch_failed = True
             self._retry_after = time.monotonic() + LAUNCH_RETRY_COOLDOWN
+            # 没有可用的 Chromium / chrome-headless-shell 时给调用方一个明确信号，
+            # 用于在文字报告顶部提示“已自动转为文字模式”。
+            error_text = str(first_exc).lower()
+            if any(
+                marker in error_text
+                for marker in ("executable", "chrome-headless-shell", "chromium")
+            ):
+                self.missing_browser = True
             raise RuntimeError(f"启动 Chromium 失败（{first_exc}）") from first_exc
         finally:
             # 整个启动过程都在这个 try 里：失败、超时被 wait_for 取消、或被

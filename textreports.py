@@ -12,6 +12,7 @@ from typing import Any
 
 from .collector import (
     format_duration,
+    format_network_rate,
     format_uptime_dhms,
     human_bytes,
     human_rate,
@@ -19,13 +20,7 @@ from .collector import (
 
 _LTS_RE = re.compile(r"\s*LTS$")
 _TITLE_RULE = "─" * 24
-
-
-def progress_bar(percent: float, width: int = 10) -> str:
-    """文本进度条：42% -> ████░░░░░░"""
-    ratio = max(0.0, min(100.0, float(percent))) / 100
-    filled = int(round(ratio * width))
-    return "█" * filled + "░" * (width - filled)
+DEVELOPER_LINE = "全栈开发:轻侯雨筠"
 
 
 def os_version(snapshot: dict[str, Any]) -> str:
@@ -60,7 +55,9 @@ def storage_totals(snapshot: dict[str, Any]) -> tuple[float, float, float, float
 # --------------------------------------------------------------------------- #
 # 1. 状态概览（/服务器状态）
 # --------------------------------------------------------------------------- #
-def build_compact_report(snapshot: dict[str, Any]) -> str:
+def build_compact_report(
+    snapshot: dict[str, Any], *, network_rate_unit: str = "mib"
+) -> str:
     """生成状态概览。"""
     cpu = snapshot.get("cpu") or {}
     host = snapshot.get("host") or {}
@@ -77,7 +74,7 @@ def build_compact_report(snapshot: dict[str, Any]) -> str:
     storage_percent, storage_used, storage_avail, storage_total = storage_totals(snapshot)
 
     lines = [
-        "主机状态",
+        "服务状态",
         _TITLE_RULE,
         f"系统版本:{os_version(snapshot)}",
         f"内核版本:{host.get('kernel') or '未知'}",
@@ -87,8 +84,8 @@ def build_compact_report(snapshot: dict[str, Any]) -> str:
             l5=load.get("load5", 0.0),
             l15=load.get("load15", 0.0),
         ),
-        f"CPU使用:{cpu.get('usage', 0.0):.0f}% {cpu.get('logical_cores', 0)}核心",
         f"CPU型号:{cpu.get('model') or '未知处理器'}",
+        f"CPU利用:{cpu.get('usage', 0.0):.0f}% {cpu.get('logical_cores', 0)}核心",
         f"运行内存:{memory.get('percent', 0.0):.0f}% ("
         f"{human_bytes(mem_used)}/{human_bytes(mem_total)})",
     ]
@@ -110,18 +107,19 @@ def build_compact_report(snapshot: dict[str, Any]) -> str:
         lines.append("存储空间:读取失败")
 
     lines.append(
-        f"累计流量:{human_bytes(network.get('sent', 0))}/"
-        f"{human_bytes(network.get('received', 0))}"
+        f"网络流量:上传 {human_bytes(network.get('sent', 0))}"
+        f"　下载 {human_bytes(network.get('received', 0))}"
     )
     lines.append(
-        f"网络速率:上传 {human_rate(network.get('upload_rate', 0.0))}"
-        f"　下载 {human_rate(network.get('download_rate', 0.0))}"
+        f"网络速率:上传 {format_network_rate(network.get('upload_rate', 0.0), network_rate_unit)}"
+        f"　下载 {format_network_rate(network.get('download_rate', 0.0), network_rate_unit)}"
     )
     lines.append(f"运行进程:{processes.get('processes', 0)}个")
     lines.append(f"网络连接:{connections.get('total', 0)}个")
-    lines.append(f"数据范围:{(snapshot.get('scope') or {}).get('label', '未知')}")
+    lines.append(f"运行环境:{(snapshot.get('scope') or {}).get('label', '未知')}")
     lines.append(f"当前时间:{snapshot_time(snapshot)}")
     lines.append(f"开机时长:{format_uptime_dhms(snapshot.get('uptime', 0.0))}")
+    lines.append(DEVELOPER_LINE)
     return "\n".join(lines)
 
 
@@ -131,14 +129,10 @@ def build_compact_report(snapshot: dict[str, Any]) -> str:
 def _section_system(snapshot: dict[str, Any]) -> list[str]:
     host = snapshot.get("host") or {}
     cpu = snapshot.get("cpu") or {}
-    hardware = " ".join(
-        part for part in (host.get("vendor"), host.get("product")) if part
-    ).strip()
-    if host.get("virtualization"):
-        hardware = f"{hardware}（{host['virtualization']}）".strip()
+    virtualization = host.get("virtualization") or "物理机"
 
     freq = f" / {cpu['mhz'] / 1000:.2f}GHz" if cpu.get("mhz") else ""
-    core_text = f"{cpu.get('logical_cores', 0)} 核{freq}"
+    core_text = f"{cpu.get('logical_cores', 0)} 核心{freq}"
     if cpu.get("physical_cores") and cpu["physical_cores"] != cpu.get("logical_cores"):
         core_text = f"{cpu['physical_cores']} 物理核 / {cpu['logical_cores']} 线程{freq}"
 
@@ -147,18 +141,17 @@ def _section_system(snapshot: dict[str, Any]) -> list[str]:
         time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(boot_time)) if boot_time else "未知"
     )
 
-    lines = [
+    return [
         "【系统信息】",
-        f" 数据范围:{(snapshot.get('scope') or {}).get('label', '未知')}",
-        f" 操作系统:{host.get('os') or '未知'}",
+        f" 运行环境:{(snapshot.get('scope') or {}).get('label', '未知')}",
+        f" 系统版本:{host.get('os') or '未知'}",
         f" 内核版本:{host.get('kernel') or '未知'}（{host.get('arch') or '未知架构'}）",
-        f" 处理器:{cpu.get('model') or '未知处理器'} · {core_text}",
+        f" CPU型号:{cpu.get('model') or '未知处理器'} · {core_text}",
+        f" 虚拟架构:{virtualization}",
+        f" 运行时间:{format_duration(snapshot.get('uptime', 0.0))}",
+        f" 启动时间:{boot_text}",
+        f" 系统时间:{snapshot_time(snapshot)}",
     ]
-    if hardware:
-        lines.append(f" 硬件:{hardware}")
-    lines.append(f" 运行时长:{format_duration(snapshot.get('uptime', 0.0))}（开机于 {boot_text}）")
-    lines.append(f" 系统时间:{snapshot_time(snapshot)}")
-    return lines
 
 
 def _section_resource(snapshot: dict[str, Any]) -> list[str]:
@@ -166,34 +159,38 @@ def _section_resource(snapshot: dict[str, Any]) -> list[str]:
     load = snapshot.get("load") or {}
     memory = snapshot.get("memory") or {}
     swap = snapshot.get("swap") or {}
-    cores = cpu.get("logical_cores") or 0
 
-    lines = ["【资源概览】"]
-    lines.append(
-        f" CPU　[{progress_bar(cpu.get('usage', 0.0))}] {cpu.get('usage', 0.0):.0f}%"
-        f"　负载 {load.get('load1', 0.0):.2f} / {load.get('load5', 0.0):.2f} / {load.get('load15', 0.0):.2f}"
-        f"（{load.get('percent', 0.0):.0f}% × {cores} 核）"
-    )
+    lines = [
+        "【资源概览】",
+        f" 系统负载:{load.get('percent', 0.0):.0f}% "
+        f"({load.get('load1', 0.0):.2f} / {load.get('load5', 0.0):.2f} / "
+        f"{load.get('load15', 0.0):.2f})",
+    ]
+
+    cpu_line = f" CPU利用:{cpu.get('usage', 0.0):.0f}%"
+    per_core = cpu.get("per_core") or []
+    if per_core:
+        shown = " ".join(f"{value:.0f}%" for value in per_core[:8])
+        if len(per_core) > 8:
+            shown += f" …共{len(per_core)}核"
+        cpu_line += f" (各核心 {shown})"
+    lines.append(cpu_line)
+
     mem_total = memory.get("total", 0)
-    mem_text = f"{human_bytes(memory.get('used', 0))} / {human_bytes(mem_total)}"
+    mem_text = f"{human_bytes(memory.get('used', 0))}/{human_bytes(mem_total)}"
     if mem_total:
-        mem_text += f"（可用 {human_bytes(memory.get('available', 0))}，缓存 {human_bytes(memory.get('cached', 0))}）"
-    lines.append(
-        f" 内存　[{progress_bar(memory.get('percent', 0.0))}] "
-        f"{memory.get('percent', 0.0):.0f}%　{mem_text}"
-    )
+        mem_text += (
+            f"，可用 {human_bytes(memory.get('available', 0))}"
+            f"，缓存 {human_bytes(memory.get('cached', 0))}"
+        )
+    lines.append(f" 运行内存:{memory.get('percent', 0.0):.0f}% ({mem_text})")
     if swap.get("total"):
         lines.append(
-            f" SWAP　[{progress_bar(swap.get('percent', 0.0))}] "
-            f"{swap.get('percent', 0.0):.0f}%　"
-            f"{human_bytes(swap.get('used', 0))} / {human_bytes(swap.get('total', 0))}"
+            f" 虚拟内存:{swap.get('percent', 0.0):.0f}% ("
+            f"{human_bytes(swap.get('used', 0))}/{human_bytes(swap.get('total', 0))})"
         )
     else:
-        lines.append(" SWAP　[░░░░░░░░░░] 未启用")
-
-    if cpu.get("per_core"):
-        cores_text = " ".join(f"{value:.0f}%" for value in cpu["per_core"][:16])
-        lines.append(f" 各核心:{cores_text}")
+        lines.append(" 虚拟内存:未启用")
     return lines
 
 
@@ -221,76 +218,61 @@ def _section_disk(
     for item in partitions[:max_partitions]:
         fstype = item.get("fstype") or "-"
         lines.append(
-            f" {item['device']} → {item['mountpoint']}（{fstype}）"
-            f"　[{progress_bar(item['percent'])}] {item['percent']:.0f}%"
+            f" {item['device']} → 被挂载到 {item['mountpoint']}（{fstype}）"
+            f"　{item['percent']:.0f}%"
             f"　{human_bytes(item['used'])}/{human_bytes(item['total'])}"
         )
     if len(partitions) > max_partitions:
         lines.append(f" 另有 {len(partitions) - max_partitions} 个分区未展示")
     lines.append(
-        f" 磁盘 IO:读 {human_rate(disk_io.get('read_rate', 0.0))}　"
-        f"写 {human_rate(disk_io.get('write_rate', 0.0))}　"
-        f"（累计 读 {human_bytes(disk_io.get('total_read', 0))} / "
-        f"写 {human_bytes(disk_io.get('total_write', 0))}）"
+        f" 磁盘 IO:读取 {human_rate(disk_io.get('read_rate', 0.0))}　"
+        f"写入 {human_rate(disk_io.get('write_rate', 0.0))}　"
+        f"（累计 读取 {human_bytes(disk_io.get('total_read', 0))} / "
+        f"写入 {human_bytes(disk_io.get('total_write', 0))}）"
     )
     return lines
 
 
-def _section_extended(snapshot: dict[str, Any]) -> list[str]:
-    """展示可选的温度、GPU、容器和电池指标。"""
-    lines = ["【扩展指标】"]
-    temperature = snapshot.get("temperature") or {}
-    if temperature:
-        hottest = temperature.get("hottest") or {}
-        lines.append(
-            f" 温度:{hottest.get('celsius', 0):.1f}°C"
-            f"（{hottest.get('label', '未知传感器')}，"
-            f"平均 {temperature.get('average', 0):.1f}°C）"
-        )
-    gpus = snapshot.get("gpu") or []
-    for index, gpu in enumerate(gpus, start=1):
-        lines.append(
-            f" GPU {index}:{gpu.get('name', 'NVIDIA GPU')}　"
-            f"占用 {gpu.get('utilization', 0):.0f}%　"
-            f"温度 {gpu.get('temperature', 0):.0f}°C　"
-            f"显存 {human_bytes(gpu.get('memory_used', 0))}/"
-            f"{human_bytes(gpu.get('memory_total', 0))}"
-        )
-    containers = snapshot.get("containers") or {}
-    if containers:
-        lines.append(
-            f" Docker:运行 {containers.get('running', 0)} / "
-            f"总计 {containers.get('total', 0)}，"
-            f"停止 {containers.get('stopped', 0)}"
-        )
-    battery = snapshot.get("battery") or {}
-    if battery:
-        lines.append(
-            f" 电池:{battery.get('percent', 0)}%　"
-            f"{battery.get('status') or '未知状态'}"
-        )
-    return lines if len(lines) > 1 else []
+def _section_container(snapshot: dict[str, Any]) -> list[str]:
+    """容器数量与 Docker 虚拟网络；插件自身在容器内时输出不存在值。"""
+    containers = snapshot.get("containers")
+    if not containers:
+        return ["【容器信息】", " 容器数量:未知", " 虚拟网桥:未知"]
+    if containers.get("in_container"):
+        return ["【容器信息】", " 容器数量:不存在值", " 虚拟网桥:不存在值"]
+    if containers.get("available"):
+        total_text = f"{containers.get('total', 0)}个"
+    else:
+        total_text = "未检测到 Docker"
+    return [
+        "【容器信息】",
+        f" 容器数量:{total_text}",
+        f" 虚拟网桥:{containers.get('networks', 0)}个",
+    ]
 
 
-def _section_network(snapshot: dict[str, Any]) -> list[str]:
+def _section_network(
+    snapshot: dict[str, Any], network_rate_unit: str = "mib"
+) -> list[str]:
     network = snapshot.get("network") or {}
     connections = snapshot.get("connections") or {}
 
     lines = ["【网络统计】"]
     lines.append(
-        f" 累计流量:↑ {human_bytes(network.get('sent', 0))}　↓ {human_bytes(network.get('received', 0))}"
+        f" 累计流量:上传 {human_bytes(network.get('sent', 0))}"
+        f"　下载 {human_bytes(network.get('received', 0))}"
     )
     lines.append(
-        f" 当前速率:↑ {human_rate(network.get('upload_rate', 0.0))}　"
-        f"↓ {human_rate(network.get('download_rate', 0.0))}"
+        f" 当前速率:上传 {format_network_rate(network.get('upload_rate', 0.0), network_rate_unit)}　"
+        f"下载 {format_network_rate(network.get('download_rate', 0.0), network_rate_unit)}"
     )
     if connections:
         lines.append(
-            f" 连接数:{connections.get('total', 0)} 个"
+            f" 连接数量:{connections.get('total', 0)} 个"
             f"（TCP {connections.get('tcp', 0)} / UDP {connections.get('udp', 0)}"
-            f"；已建立 {connections.get('established', 0)}"
-            f" / 监听 {connections.get('listen', 0)}"
-            f" / TIME_WAIT {connections.get('time_wait', 0)}）"
+            f"；已经建立 {connections.get('established', 0)}"
+            f" / 正在监听 {connections.get('listen', 0)}"
+            f" / 时间等待 {connections.get('time_wait', 0)}）"
         )
     return lines
 
@@ -305,11 +287,11 @@ def _section_process(snapshot: dict[str, Any], top_n: int = 5, sort_key: str = "
     if not top:
         lines.append(" 未获取到进程排行")
         return lines
-    lines.append(f" Top {len(top)}（按{label}）:")
-    for index, item in enumerate(top, start=1):
+    lines.append(f" Top {min(top_n, len(top))}（按{label}）:")
+    for index, item in enumerate(top[:top_n], start=1):
         cpu_part = f"{item.get('cpu_percent', 0.0):.1f}%"
         mem_part = f"{human_bytes(item.get('memory', 0))}（{item.get('memory_percent', 0.0):.1f}%）"
-        lines.append(f"  {index}. {item.get('name', '?')}　CPU {cpu_part}　内存 {mem_part}")
+        lines.append(f"  {index}. {item.get('name', '?')}　CPU {cpu_part}　RAM {mem_part}")
     return lines
 
 
@@ -321,10 +303,11 @@ def build_detail_report(
     max_partitions: int = 8,
     disk_path: str = "/",
     sections: dict[str, bool] | None = None,
+    network_rate_unit: str = "mib",
 ) -> str:
     """生成状态详情。"""
     sections = sections or {}
-    blocks: list[list[str]] = [["主机状态", _TITLE_RULE]]
+    blocks: list[list[str]] = [["服务状态", _TITLE_RULE]]
 
     if sections.get("system", True):
         blocks.append(_section_system(snapshot))
@@ -334,11 +317,10 @@ def build_detail_report(
         blocks.append(
             _section_disk(snapshot, max_partitions=max_partitions, disk_path=disk_path)
         )
-    extended = _section_extended(snapshot)
-    if extended:
-        blocks.append(extended)
+    if sections.get("container", True):
+        blocks.append(_section_container(snapshot))
     if sections.get("network", True):
-        blocks.append(_section_network(snapshot))
+        blocks.append(_section_network(snapshot, network_rate_unit=network_rate_unit))
     if sections.get("process", True):
         blocks.append(_section_process(snapshot, top_n=top_n, sort_key=process_sort_key))
 
@@ -346,4 +328,5 @@ def build_detail_report(
     if errors and sections.get("errors", True):
         blocks.append(["【采集错误】", *[f" ！{item}" for item in errors[:5]]])
 
+    blocks.append([DEVELOPER_LINE])
     return "\n".join("\n".join(block) for block in blocks if block)

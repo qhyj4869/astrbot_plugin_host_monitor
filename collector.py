@@ -100,10 +100,7 @@ PROC_NET_DEV = "/proc/net/dev"
 PROC_DISKSTATS = "/proc/diskstats"
 PROC_UPTIME = "/proc/uptime"
 PROC_CPUINFO = "/proc/cpuinfo"
-PROC_VERSION = "/proc/version"
 OS_RELEASE = "/etc/os-release"
-SYS_THERMAL = "/sys/class/thermal"
-SYS_POWER_SUPPLY = "/sys/class/power_supply"
 SYS_NET = "/sys/class/net"
 
 # cgroup 资源限制：容器内 /proc/meminfo、/proc/cpuinfo 反映的是宿主机口径，
@@ -160,8 +157,21 @@ def human_bytes(num: float, precision: int = 2) -> str:
 
 
 def human_rate(bytes_per_second: float) -> str:
-    """网络 / 磁盘速率，例如 "1.50MiB/s"。"""
+    """网络 / 磁盘速率（1024 进制），例如 "1.50MiB/s"。"""
     return f"{human_bytes(bytes_per_second)}/s"
+
+
+def human_rate_mbps(bytes_per_second: float, precision: int = 2) -> str:
+    """网络速率按标准 Mbps 显示（1 Mbps = 10^6 bit/s），例如 "5.64Mbps"。"""
+    value = max(float(bytes_per_second), 0.0) * 8 / 1_000_000
+    return f"{value:.{precision}f}Mbps"
+
+
+def format_network_rate(bytes_per_second: float, unit: str = "mib") -> str:
+    """按配置的速率单位格式化：mib 走 1024 进制，mbps 走标准 10^6 bit/s。"""
+    if str(unit).strip().lower() == "mbps":
+        return human_rate_mbps(bytes_per_second)
+    return human_rate(bytes_per_second)
 
 
 def format_duration(seconds: float) -> str:
@@ -197,13 +207,6 @@ def sanitize_process_name(name: str, limit: int = 120) -> str:
     """清理进程名中的控制字符，避免破坏文本报告格式。"""
     cleaned = "".join(char if char.isprintable() else "?" for char in str(name))
     return cleaned.strip()[:limit] or "?"
-
-
-def read_int(path: str) -> int | None:
-    try:
-        return int(read_text(path).strip())
-    except (OSError, ValueError):
-        return None
 
 
 def run_command(
@@ -257,7 +260,7 @@ class _Errors:
         try:
             return func(*args, **kwargs)
         except Exception as exc:  # noqa: BLE001 - 单项失败不应中断整体采集
-            logger.warning("主机状态采集失败 [%s]: %s", label, exc)
+            logger.warning("服务状态采集失败 [%s]: %s", label, exc)
             self.items.append(f"{label}: {exc}")
             return default
 
@@ -300,19 +303,21 @@ def collect_host() -> dict[str, Any]:
             pass
 
     # 优先根据 DMI 厂商识别具体虚拟化类型，再回退到通用 hypervisor 标志。
+    # 报告里的“虚拟架构”只输出平台名称（KVM、VMware、Microsoft 等），
+    # 不做“虚拟机/云主机”之类的翻译后缀；未检测到则由展示层输出“物理机”。
     hint = f"{host['vendor']} {host['product']}".lower()
     for marker, label in (
-        ("kvm", "KVM 虚拟机"),
-        ("qemu", "QEMU 虚拟机"),
-        ("vmware", "VMware 虚拟机"),
-        ("virtualbox", "VirtualBox 虚拟机"),
-        ("innotek", "VirtualBox 虚拟机"),
-        ("xen", "Xen 虚拟机"),
-        ("openstack", "OpenStack 云主机"),
-        ("amazon", "AWS 云主机"),
-        ("alibaba", "阿里云主机"),
-        ("tencent", "腾讯云主机"),
-        ("microsoft", "Azure 云主机"),
+        ("kvm", "KVM"),
+        ("qemu", "QEMU"),
+        ("vmware", "VMware"),
+        ("virtualbox", "VirtualBox"),
+        ("innotek", "VirtualBox"),
+        ("xen", "Xen"),
+        ("openstack", "OpenStack"),
+        ("amazon", "AWS"),
+        ("alibaba", "Alibaba Cloud"),
+        ("tencent", "Tencent Cloud"),
+        ("microsoft", "Microsoft"),
     ):
         if marker in hint:
             host["virtualization"] = label
@@ -321,14 +326,17 @@ def collect_host() -> dict[str, Any]:
         try:
             cpuinfo = read_text(PROC_CPUINFO).lower()
             if "hypervisor" in cpuinfo:
-                host["virtualization"] = "虚拟化环境"
+                host["virtualization"] = "虚拟化"
         except OSError:
             pass
     return host
 
 
 def collect_scope(host: dict[str, Any] | None = None) -> dict[str, str]:
-    """标识当前数据来自宿主机还是容器，避免混淆监控口径。"""
+    """标识当前数据来自宿主机还是容器，避免混淆监控口径。
+
+    运行环境只输出“宿主机”或“容器”，虚拟化类型由“虚拟架构”单独展示。
+    """
     in_container = os.path.exists("/.dockerenv") or os.path.exists("/run/.containerenv")
     if not in_container:
         try:
@@ -336,11 +344,9 @@ def collect_scope(host: dict[str, Any] | None = None) -> dict[str, str]:
             in_container = any(marker in cgroup for marker in ("docker", "kubepods", "containerd", "lxc"))
         except OSError:
             pass
-    virtualization = (host or {}).get("virtualization") or ""
     if in_container:
         return {"mode": "container", "label": "容器"}
-    label = f"宿主机（{virtualization}）" if virtualization else "宿主机"
-    return {"mode": "host", "label": label}
+    return {"mode": "host", "label": "宿主机"}
 
 
 def collect_cpu_static() -> dict[str, Any]:
@@ -971,7 +977,7 @@ def top_processes(
 
 
 # --------------------------------------------------------------------------- #
-# 运行时长 / 深度指标（温度、GPU、容器、电池）
+# 运行时长 / 容器
 # --------------------------------------------------------------------------- #
 def collect_uptime() -> tuple[float, float]:
     """返回 (运行秒数, 开机时间戳)。"""
@@ -979,72 +985,22 @@ def collect_uptime() -> tuple[float, float]:
     return uptime, time.time() - uptime
 
 
-def collect_temperature() -> dict[str, Any] | None:
-    """温度传感器（thermal zone），无传感器时返回 None。"""
-    base = SYS_THERMAL
-    samples: list[dict[str, Any]] = []
-    if os.path.isdir(base):
-        for entry in sorted(os.listdir(base)):
-            if not entry.startswith("thermal_zone"):
-                continue
-            raw = read_int(os.path.join(base, entry, "temp"))
-            if raw is None:
-                continue
-            label = ""
-            try:
-                label = read_text(os.path.join(base, entry, "type")).strip()
-            except OSError:
-                pass
-            samples.append({"label": label or entry, "celsius": round(raw / 1000.0, 1)})
-    if not samples:
-        return None
-    hottest = max(samples, key=lambda item: item["celsius"])
-    average = sum(item["celsius"] for item in samples) / len(samples)
-    return {
-        "count": len(samples),
-        "hottest": hottest,
-        "average": round(average, 1),
-        "samples": samples[:6],
-    }
-
-
-def collect_gpu(errors: _Errors | None = None) -> list[dict[str, Any]] | None:
-    """NVIDIA GPU（需要 nvidia-smi）。"""
-    output = run_command(
-        [
-            "nvidia-smi",
-            "--query-gpu=name,utilization.gpu,temperature.gpu,memory.used,memory.total",
-            "--format=csv,noheader,nounits",
-        ],
-        timeout=3.0,
-        errors=errors,
-        label="nvidia-smi",
+def count_docker_network_interfaces() -> int:
+    """统计 Docker 创建的虚拟网卡与网桥数量（docker0、br-*、veth*）。"""
+    try:
+        names = os.listdir(SYS_NET)
+    except OSError:
+        return 0
+    return sum(
+        1
+        for name in names
+        if name == "docker0" or name.startswith(("br-", "veth"))
     )
-    if not output:
-        return None
-    gpus: list[dict[str, Any]] = []
-    for line in output.splitlines():
-        parts = [part.strip() for part in line.split(",")]
-        if len(parts) < 5:
-            continue
-        try:
-            gpus.append(
-                {
-                    "name": parts[0] or "NVIDIA GPU",
-                    "utilization": float(parts[1]),
-                    "temperature": float(parts[2]),
-                    "memory_used": float(parts[3]) * 1024 * 1024,
-                    "memory_total": float(parts[4]) * 1024 * 1024,
-                }
-            )
-        except ValueError:
-            continue
-    return gpus or None
 
 
 def collect_containers(
     timeout: float = 4.0, errors: _Errors | None = None
-) -> dict[str, Any] | None:
+) -> dict[str, Any]:
     """Docker 容器概览（需要 docker CLI 与访问权限）。"""
     output = run_command(
         ["docker", "ps", "-a", "--format", "{{.Names}}\t{{.State}}\t{{.Image}}"],
@@ -1052,8 +1008,16 @@ def collect_containers(
         errors=errors,
         label="docker",
     )
+    networks = count_docker_network_interfaces()
     if output is None:
-        return None
+        return {
+            "in_container": False,
+            "available": False,
+            "total": 0,
+            "running": 0,
+            "stopped": 0,
+            "networks": networks,
+        }
     items: list[dict[str, Any]] = []
     for line in output.splitlines():
         parts = line.split("\t")
@@ -1068,36 +1032,14 @@ def collect_containers(
         )
     running = sum(1 for item in items if item["state"].lower() == "running")
     return {
+        "in_container": False,
+        "available": True,
         "total": len(items),
         "running": running,
         "stopped": len(items) - running,
+        "networks": networks,
         "items": items[:20],
     }
-
-
-def collect_battery() -> dict[str, Any] | None:
-    """电池状态（笔记本 / 部分云主机），无电池返回 None。"""
-    base = SYS_POWER_SUPPLY
-    if not os.path.isdir(base):
-        return None
-    for entry in sorted(os.listdir(base)):
-        if not entry.upper().startswith("BAT"):
-            continue
-        capacity = read_int(os.path.join(base, entry, "capacity"))
-        if capacity is None:
-            continue
-        status = ""
-        try:
-            status = read_text(os.path.join(base, entry, "status")).strip()
-        except OSError:
-            pass
-        return {
-            "name": entry,
-            "percent": max(0, min(100, capacity)),
-            "status": status,
-            "plugged": status.lower() in ("charging", "full"),
-        }
-    return None
 
 
 # --------------------------------------------------------------------------- #
@@ -1164,8 +1106,8 @@ def _cached_static(
     return dict(value) if isinstance(value, dict) else value
 
 
-# 扩展指标需要执行 nvidia-smi / docker，单次开销可达数百毫秒，而详情报告
-# 可能被频繁触发；给它们一个进程级短缓存，避免每个请求都拉起子进程。
+# 容器采集需要执行 docker，单次开销可达数百毫秒，而详情报告可能被频繁触发；
+# 给它一个进程级短缓存，避免每个请求都拉起子进程。
 EXTENDED_CACHE_TTL = 30.0
 _extended_cache: dict[str, tuple[float, Any]] = {}
 
@@ -1188,7 +1130,7 @@ def _cached_extended(
     try:
         result = func()
     except Exception as exc:  # noqa: BLE001 - 外部命令失败不应中断快照
-        logger.debug("扩展指标采集失败 [%s]: %s", name, exc)
+        logger.debug("容器采集失败 [%s]: %s", name, exc)
         return None
     _extended_cache[name] = (now, result)
     return result
@@ -1198,18 +1140,17 @@ def _collect_static(
     errors: _Errors,
     *,
     deep: bool,
-    extended_metrics: bool,
     disk_path: str,
 ) -> dict[str, Any]:
     """所有与双次采样无关的采集，统一在单个工作线程内完成。
 
-    不变量项（系统信息 / DMI / CPU 型号 / 数据范围）走进程级 TTL 缓存；
+    不变量项（系统信息 / DMI / CPU 型号 / 运行环境）走进程级 TTL 缓存；
     /proc/mounts 的 statvfs 保持每份快照重新读取，网络连接给 5s 短缓存。
     """
     static: dict[str, Any] = {}
     static["host"] = errors.call("系统信息", _cached_static, {}, "host", collect_host)
     static["scope"] = errors.call(
-        "数据范围",
+        "运行环境",
         _cached_static,
         {"mode": "unknown", "label": "未知"},
         "scope",
@@ -1238,31 +1179,27 @@ def _collect_static(
     )
     # 注：network.interfaces 未被任何渲染器展示，采集热路径不再收集网卡列表
     # （collect_net_interfaces 仍保留，供调试与后续接入）。
-    collect_extended = deep and extended_metrics
-    if collect_extended:
-        # 温度 / 电池只是读 /sys 下的小文件，保持每次实时采集；
-        # GPU / 容器要执行子进程，走 30s 缓存避免频繁触发 nvidia-smi、docker
-        static["temperature"] = errors.call("温度", collect_temperature, None)
-        static["gpu"] = errors.call(
-            "GPU",
-            _cached_extended,
-            None,
-            "gpu",
-            lambda: collect_gpu(errors=errors),
-        )
-        static["containers"] = errors.call(
-            "容器",
-            _cached_extended,
-            None,
-            "containers",
-            lambda: collect_containers(errors=errors),
-        )
-        static["battery"] = errors.call("电池", collect_battery, None)
+    if deep:
+        # 插件自身跑在容器里时，容器数量 / 虚拟网桥没有可信口径，直接给“不存在值”
+        if (static.get("scope") or {}).get("mode") == "container":
+            static["containers"] = {
+                "in_container": True,
+                "available": False,
+                "total": 0,
+                "running": 0,
+                "stopped": 0,
+                "networks": 0,
+            }
+        else:
+            static["containers"] = errors.call(
+                "容器",
+                _cached_extended,
+                None,
+                "containers",
+                lambda: collect_containers(errors=errors),
+            )
     else:
-        static["temperature"] = None
-        static["gpu"] = None
         static["containers"] = None
-        static["battery"] = None
     return static
 
 
@@ -1276,10 +1213,9 @@ async def collect_snapshot(
     include_processes: bool | None = None,
     process_mode: str = "details",
     include_deep: bool = True,
-    extended_metrics: bool = False,
-    include_virtual_interfaces: bool = False,
+    include_virtual_interfaces: bool = True,
 ) -> dict[str, Any]:
-    """采集一份完整的主机状态快照（JSON 友好结构）。
+    """采集一份完整的服务状态快照（JSON 友好结构）。
 
     ``process_mode`` 支持 ``none``、``count``、``details``。紧凑报告只取进程数，
     避免为一次采样完整读取两次 /proc；``include_processes`` 仅保留给旧调用方。
@@ -1298,7 +1234,6 @@ async def collect_snapshot(
             _collect_static,
             errors,
             deep=include_deep,
-            extended_metrics=extended_metrics,
             disk_path=disk_path,
         )
     )
@@ -1440,10 +1375,7 @@ async def collect_snapshot(
         "processes": process_info,
         "uptime": uptime,
         "boot_time": boot_time,
-        "temperature": static.get("temperature"),
-        "gpu": static.get("gpu"),
         "containers": static.get("containers"),
-        "battery": static.get("battery"),
         "errors": errors.items,
     }
     return snapshot

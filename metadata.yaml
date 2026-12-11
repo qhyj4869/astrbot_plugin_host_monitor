@@ -1,7 +1,8 @@
 name: astrbot_plugin_host_monitor
-display_name: 主机状态
-short_desc: 查看 Linux 主机或容器的状态，支持图片和文本输出
-desc: 读取本机 /proc、/sys 和文件系统信息，展示 CPU、内存、磁盘、网络和进程状态。可输出图片或文本，失败时自动改为文本。默认仅管理员可用，支持额外用户白名单。
-version: v2.1.0
-author: local
+display_name: 服务状态
+short_desc: Linux 服务器状态概览与详情
+desc: 读取 Linux 主机的 /proc、/sys 和文件系统信息，提供 CPU、内存、磁盘、网络、容器和进程的概览与详情。支持图片与文本输出、MiB/s 与 Mbps 速率切换，浏览器缺失时自动回退文本。默认仅管理员可用，支持额外用户白名单。
+version: v2.2.0
+author: 轻侯雨筠
+repo: https://github.com/qhyj4869/astrbot_plugin_host_monitor
 astrbot_version: ">=4.0.0"

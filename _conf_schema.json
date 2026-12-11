@@ -3,13 +3,13 @@
         "description": "仅管理员可用",
         "type": "bool",
         "default": true,
-        "hint": "开启后，只有 AstrBot 管理员和白名单用户能查看状态"
+        "hint": "开启后只有 AstrBot 管理员和白名单用户能查看，建议保持开启"
     },
     "allowed_users": {
         "description": "额外授权用户",
         "type": "list",
         "default": [],
-        "hint": "填写允许查看状态的用户 ID，每行一个；留空表示不额外授权"
+        "hint": "除管理员外允许查看的用户 ID，每行一个；留空表示不额外授权"
     },
     "render_mode": {
         "description": "输出方式",
@@ -19,89 +19,90 @@
             "image",
             "text"
         ],
-        "hint": "图片适合手机查看，文本更省资源；图片渲染失败时会自动改为文本"
+        "hint": "image 发送图片，text 发送纯文本；图片模式缺少浏览器时会自动改用文本"
+    },
+    "network_rate_unit": {
+        "description": "网络速率单位",
+        "type": "string",
+        "default": "MiB/s",
+        "options": [
+            "MiB/s",
+            "Mbps"
+        ],
+        "hint": "MiB/s 按 1024 进制显示（KiB/s、MiB/s）；Mbps 按标准 10^6 bit/s 显示"
     },
     "disk_path": {
-        "description": "磁盘路径",
+        "description": "磁盘统计路径",
         "type": "string",
         "default": "/",
-        "hint": "一般保持 / 即可；需要查看其他挂载点时再修改"
-    },
-    "network_interface": {
-        "description": "监控网卡",
-        "type": "string",
-        "default": "",
-        "hint": "一般留空，表示统计所有真实网卡；也可填写 eth0、ens3 等网卡名"
-    },
-    "extended_metrics": {
-        "description": "显示更多硬件信息",
-        "type": "bool",
-        "default": false,
-        "hint": "显示温度、GPU、Docker 容器和电池状态；默认关闭"
+        "hint": "汇总容量时使用的路径，一般填 / 即可"
     },
     "cpu_sample_interval": {
-        "description": "采样间隔（秒）",
+        "description": "CPU 采样间隔（秒）",
         "type": "float",
         "default": 0.5,
-        "hint": "一般保持默认；数值越大结果越稳定，但等待时间也更长"
-    },
-    "include_virtual_interfaces": {
-        "description": "包含虚拟网卡",
-        "type": "bool",
-        "default": false,
-        "hint": "一般关闭；Docker 或虚拟机环境可开启"
+        "hint": "两次采样之间的等待时间，范围 0.1 ~ 5 秒；一般保持默认"
     },
     "snapshot_cache_ttl": {
         "description": "状态缓存时间（秒）",
         "type": "float",
         "default": 1.5,
-        "hint": "短时间内重复使用结果，减少资源占用；一般保持默认"
+        "hint": "短时间内重复查询复用同一份数据，范围 0 ~ 30 秒；一般保持默认"
     },
     "top_n": {
         "description": "进程排行数量",
         "type": "int",
         "default": 5,
-        "hint": "状态详情中显示多少个进程，范围 1 ~ 30"
+        "hint": "详情里显示多少个进程，范围 1 ~ 10"
     },
     "process_sort_key": {
         "description": "进程排行依据",
         "type": "string",
         "default": "cpu",
-        "options": ["cpu", "memory"],
+        "options": [
+            "cpu",
+            "memory"
+        ],
         "hint": "cpu 按处理器占用排序，memory 按内存占用排序"
     },
     "max_partitions": {
         "description": "磁盘分区显示数量",
         "type": "int",
         "default": 8,
-        "hint": "状态详情中最多显示多少个分区，范围 1 ~ 64"
+        "hint": "详情里最多显示多少个分区，范围 1 ~ 64"
     },
     "show_system": {
         "description": "显示系统信息",
         "type": "bool",
         "default": true,
-        "hint": "系统版本、内核、处理器和运行时长"
+        "hint": "系统版本、内核版本、CPU 型号、虚拟架构和运行时间"
     },
     "show_resource": {
-        "description": "显示资源使用",
+        "description": "显示资源概览",
         "type": "bool",
         "default": true,
-        "hint": "CPU、内存、SWAP 和各核心占用"
+        "hint": "系统负载、CPU 利用率、运行内存和虚拟内存"
     },
     "show_disk": {
         "description": "显示磁盘分区",
         "type": "bool",
         "default": true,
-        "hint": "各分区占用和读写速度"
+        "hint": "各分区占用和磁盘读写速度"
     },
-    "show_network": {
-        "description": "显示网络状态",
+    "show_container": {
+        "description": "显示容器信息",
         "type": "bool",
         "default": true,
-        "hint": "流量、网速和连接数"
+        "hint": "Docker 容器数量和虚拟网卡、网桥数量"
+    },
+    "show_network": {
+        "description": "显示网络统计",
+        "type": "bool",
+        "default": true,
+        "hint": "累计流量、当前速率和连接数量"
     },
     "show_process": {
-        "description": "显示进程排行",
+        "description": "显示进程信息",
         "type": "bool",
         "default": true,
         "hint": "进程、线程数量和占用排行"
@@ -110,6 +111,6 @@
         "description": "显示读取错误",
         "type": "bool",
         "default": true,
-        "hint": "状态读取失败时显示对应项目"
+        "hint": "采集失败时在报告末尾列出异常项"
     }
 }

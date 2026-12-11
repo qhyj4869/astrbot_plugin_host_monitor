@@ -85,15 +85,15 @@ def _diagnostics_values(**overrides) -> dict:
         "allowed_users": 2,
         "sample_interval": 0.5,
         "disk_path": "/",
-        "network_interface": "",
+        "network_rate_unit": "mib",
         "cache_ttl": 1.5,
-        "extended_metrics": False,
         "top_n": 5,
         "max_partitions": 8,
         "sections": {
             "system": True,
             "resource": True,
             "disk": True,
+            "container": True,
             "network": True,
             "process": False,
             "errors": True,
@@ -112,18 +112,19 @@ class DiagnosticsFormatTests(unittest.TestCase):
         text = _format_diagnostics(**_diagnostics_values())
         self.assertIsInstance(text, str)
         for expected in (
+            "【服务状态插件诊断】",
             "插件版本：2.2.0",
             "输出方式：图片（image）",
             "仅管理员：是",
             "授权用户：2 人",
             "采样间隔：0.5 秒",
             "磁盘路径：/",
-            "监控网卡：全部物理网卡",
+            "网络速率单位：MiB/s",
             "快照缓存：1.5 秒",
-            "扩展指标：关",
             "进程排行：5",
             "分区上限：8",
             "显示分区：系统 开",
+            "容器 开",
             "进程 关",
             "渲染器：可用",
             "最近渲染错误：无",
@@ -136,12 +137,12 @@ class DiagnosticsFormatTests(unittest.TestCase):
     def test_reports_errors_and_closed_renderer(self) -> None:
         text = _format_diagnostics(
             **_diagnostics_values(
-                errors=["读取 CPU 温度失败"],
+                errors=["读取 CPU 信息失败"],
                 renderer_closed=True,
                 renderer_error="渲染器已关闭",
             )
         )
-        self.assertIn("读取 CPU 温度失败", text)
+        self.assertIn("读取 CPU 信息失败", text)
         self.assertIn("渲染器：已关闭", text)
         self.assertIn("最近渲染错误：渲染器已关闭", text)
 
@@ -157,7 +158,7 @@ class PlatformGuardTests(unittest.TestCase):
     def test_windows_message(self) -> None:
         self.assertEqual(
             _unsupported_platform_message("Windows"),
-            "本插件仅支持 Linux 系统（当前：Windows），无法读取主机状态。",
+            "本插件仅支持 Linux 系统（当前：Windows），无法读取服务状态。",
         )
 
     def test_linux_is_supported(self) -> None:
@@ -182,6 +183,7 @@ class RenderConcurrencyTests(unittest.IsolatedAsyncioTestCase):
         plugin.max_partitions = 8
         plugin.disk_path = "/"
         plugin.sections = {}
+        plugin.network_rate_unit = "mib"
         return plugin
 
     async def test_busy_semaphore_falls_back_without_rendering(self) -> None:
@@ -224,6 +226,14 @@ class RenderConcurrencyTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(main_module, "build_detail_html", return_value="<html></html>"):
             self.assertIsNone(await plugin._render_image({}, "detail"))
         self.assertFalse(plugin._render_sem.locked())
+
+    def test_browser_missing_notice_prepended(self) -> None:
+        plugin = self._plugin()
+        plugin._renderer.missing_browser = True
+        text = plugin._with_fallback_notice("服务状态")
+        self.assertTrue(text.startswith(main_module.BROWSER_MISSING_NOTICE + "\n"))
+        plugin.render_mode = "text"
+        self.assertEqual(plugin._with_fallback_notice("服务状态"), "服务状态")
 
 
 if __name__ == "__main__":

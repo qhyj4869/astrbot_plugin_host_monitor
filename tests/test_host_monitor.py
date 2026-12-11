@@ -71,8 +71,13 @@ from astrbot_plugin_host_monitor.main import HostMonitorPlugin  # noqa: E402
 
 def sample_snapshot() -> dict:
     return {
-        "scope": {"mode": "host", "label": "宿主机（KVM 虚拟机）"},
-        "host": {"os": "Ubuntu 24.04.5 LTS", "kernel": "6.8.0-test", "arch": "x86_64"},
+        "scope": {"mode": "host", "label": "宿主机"},
+        "host": {
+            "os": "Ubuntu 24.04.5 LTS",
+            "kernel": "6.8.0-test",
+            "arch": "x86_64",
+            "virtualization": "KVM",
+        },
         "cpu": {
             "model": "Test CPU",
             "logical_cores": 2,
@@ -138,10 +143,14 @@ def sample_snapshot() -> dict:
         "processes": {"processes": 42, "threads": 100, "top": []},
         "uptime": 3600,
         "boot_time": 1000,
-        "temperature": None,
-        "gpu": None,
-        "containers": None,
-        "battery": None,
+        "containers": {
+            "in_container": False,
+            "available": True,
+            "total": 5,
+            "running": 3,
+            "stopped": 2,
+            "networks": 4,
+        },
         "errors": [],
     }
 
@@ -149,21 +158,45 @@ def sample_snapshot() -> dict:
 class ReportTests(unittest.TestCase):
     def test_compact_uses_total_connections_and_scope(self) -> None:
         report = textreports.build_compact_report(sample_snapshot())
+        self.assertTrue(report.startswith("服务状态\n"))
         self.assertIn("网络连接:99个", report)
         self.assertNotIn("网络连接:7个", report)
         self.assertIn("网络速率:上传", report)
-        self.assertIn("数据范围:宿主机（KVM 虚拟机）", report)
+        self.assertIn("运行环境:宿主机", report)
+        self.assertIn("全栈开发:轻侯雨筠", report)
+
+    def test_compact_renamed_fields(self) -> None:
+        report = textreports.build_compact_report(sample_snapshot())
+        self.assertIn("CPU利用:12% 2核心", report)
+        self.assertIn("虚拟内存:", report)
+        self.assertIn("网络流量:上传 100B　下载 200B", report)
+        self.assertNotIn("数据范围", report)
 
     def test_detail_includes_configured_disk_path(self) -> None:
         report = textreports.build_detail_report(sample_snapshot(), disk_path="/www")
-        self.assertIn("/dev/sdc1 → /www", report)
+        self.assertIn("/dev/sdc1 → 被挂载到 /www", report)
 
-    def test_detail_shows_extended_metrics_when_present(self) -> None:
+    def test_detail_shows_container_info(self) -> None:
+        report = textreports.build_detail_report(sample_snapshot())
+        self.assertIn("【容器信息】", report)
+        self.assertIn("容器数量:5个", report)
+        self.assertIn("虚拟网桥:4个", report)
+        self.assertIn("虚拟架构:KVM", report)
+        self.assertNotIn("【扩展指标】", report)
+
+    def test_detail_container_env_hides_counts(self) -> None:
         snapshot = sample_snapshot()
-        snapshot["containers"] = {"total": 5, "running": 3, "stopped": 2}
+        snapshot["containers"] = {
+            "in_container": True,
+            "available": False,
+            "total": 0,
+            "running": 0,
+            "stopped": 0,
+            "networks": 0,
+        }
         report = textreports.build_detail_report(snapshot)
-        self.assertIn("【扩展指标】", report)
-        self.assertIn("Docker:运行 3 / 总计 5，停止 2", report)
+        self.assertIn("容器数量:不存在值", report)
+        self.assertIn("虚拟网桥:不存在值", report)
 
     def test_image_report_escapes_process_name(self) -> None:
         snapshot = sample_snapshot()
@@ -193,8 +226,8 @@ class CollectorTests(unittest.IsolatedAsyncioTestCase):
     @staticmethod
     def static_snapshot() -> dict:
         return {
-            "host": {"virtualization": "KVM 虚拟机"},
-            "scope": {"mode": "host", "label": "宿主机（KVM 虚拟机）"},
+            "host": {"virtualization": "KVM"},
+            "scope": {"mode": "host", "label": "宿主机"},
             "cpu_static": {"model": "Test CPU", "logical_cores": 2, "physical_cores": 2},
             "memory": {"memory": {"total": 1000}, "swap": {"total": 0}},
             "load": {"load1": 0.5, "load5": 0.4, "load15": 0.3},
@@ -202,10 +235,7 @@ class CollectorTests(unittest.IsolatedAsyncioTestCase):
             "partitions": [],
             "connections": {},
             "interfaces": [],
-            "temperature": None,
-            "gpu": None,
             "containers": None,
-            "battery": None,
         }
 
     def test_process_name_sanitizes_control_characters(self) -> None:
@@ -322,8 +352,10 @@ class ConfigTests(unittest.TestCase):
     def test_schema_contains_new_security_and_performance_options(self) -> None:
         with (PLUGIN_DIR / "_conf_schema.json").open(encoding="utf-8-sig") as handle:
             schema = json.load(handle)
-        for key in ("admin_only", "allowed_users", "extended_metrics", "snapshot_cache_ttl"):
+        for key in ("admin_only", "allowed_users", "network_rate_unit", "snapshot_cache_ttl"):
             self.assertIn(key, schema)
+        self.assertNotIn("extended_metrics", schema)
+        self.assertIn("show_container", schema)
 
     def test_version_single_sourced_from_metadata(self) -> None:
         from astrbot_plugin_host_monitor.main import PLUGIN_VERSION
