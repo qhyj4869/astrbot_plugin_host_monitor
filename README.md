@@ -44,13 +44,13 @@ AstrBot 的 Linux 服务器状态插件，提供状态概览、详情和自检�
 
 ## 效果图
 
-概览（`render_mode=image` 窄版图，560px @2x）：
+概览（`render_mode=image` 窄版图，560px @2x，点开看原图）：
 
-![概览](docs/images/compact.png)
+<p><img src="docs/images/compact.png" width="300" alt="服务状态概览"></p>
 
-详情（760px 视口，限高 2400 CSS 像素裁剪）：
+详情（760px 视口，限高 2400 CSS 像素裁剪，点开看原图）：
 
-![详情](docs/images/detail.png)
+<p><img src="docs/images/detail.png" width="420" alt="服务状态详情"></p>
 
 ## 输出
 
