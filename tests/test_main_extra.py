@@ -146,6 +146,16 @@ class DiagnosticsFormatTests(unittest.TestCase):
         self.assertIn("渲染器：已关闭", text)
         self.assertIn("最近渲染错误：渲染器已关闭", text)
 
+    def test_network_fields_in_diagnostics(self) -> None:
+        text = _format_diagnostics(
+            **_diagnostics_values(network_interface="eth0", include_virtual=True)
+        )
+        self.assertIn("统计网卡：eth0", text)
+        self.assertIn("包含虚拟网卡：是", text)
+        default_text = _format_diagnostics(**_diagnostics_values())
+        self.assertIn("统计网卡：全部物理网卡", default_text)
+        self.assertIn("包含虚拟网卡：否", default_text)
+
     def test_collection_failure_is_reported(self) -> None:
         text = _format_diagnostics(
             **_diagnostics_values(elapsed_ms=None, collect_error="OSError: boom")
@@ -234,6 +244,48 @@ class RenderConcurrencyTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(text.startswith(main_module.BROWSER_MISSING_NOTICE + "\n"))
         plugin.render_mode = "text"
         self.assertEqual(plugin._with_fallback_notice("服务状态"), "服务状态")
+
+    async def test_combined_mode_image_only_for_compact(self) -> None:
+        plugin = self._plugin("combined")
+        plugin._renderer.render = AsyncMock(return_value=("x.png", None))
+        self.assertIsNone(await plugin._render_image({}, "detail"))
+        plugin._renderer.render.assert_not_awaited()
+        with patch.object(main_module, "build_compact_html", return_value="<html></html>"):
+            self.assertEqual(await plugin._render_image({}, "compact"), "x.png")
+        kwargs = plugin._renderer.render.await_args.kwargs
+        self.assertEqual(kwargs["prefix"], "compact")
+        self.assertEqual(kwargs["viewport_width"], main_module.COMPACT_VIEWPORT_WIDTH)
+        self.assertIsNone(kwargs["max_height"])
+
+    async def test_collect_timeout_propagates(self) -> None:
+        plugin = self._plugin()
+        plugin.sample_interval = 0.5
+        plugin.disk_path = "/"
+        plugin.network_interface = ""
+        plugin.include_virtual = False
+        async def slow(**_kwargs):
+            await asyncio.sleep(5)
+            return {}
+        with (
+            patch.object(main_module, "collect_snapshot", side_effect=slow),
+            patch.object(main_module, "COLLECT_CALL_TIMEOUT", 0.01),
+        ):
+            with self.assertRaises(asyncio.TimeoutError):
+                await plugin._snapshot(include_deep=False, process_mode="count")
+
+
+class SettingsLogTests(unittest.TestCase):
+    def test_config_log_only_when_changed(self) -> None:
+        plugin = object.__new__(HostMonitorPlugin)
+        plugin.config = {"render_mode": "text", "top_n": 4}
+        with patch.object(main_module.logger, "info") as info:
+            plugin._reload_settings()
+            self.assertEqual(info.call_count, 1)
+            plugin._reload_settings()  # 配置未变不重复刷 INFO
+            self.assertEqual(info.call_count, 1)
+            plugin.config = {"render_mode": "text", "top_n": 6}
+            plugin._reload_settings()
+            self.assertEqual(info.call_count, 2)
 
 
 if __name__ == "__main__":

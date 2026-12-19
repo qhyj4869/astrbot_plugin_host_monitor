@@ -17,9 +17,10 @@
         "default": "image",
         "options": [
             "image",
+            "combined",
             "text"
         ],
-        "hint": "image 发送图片，text 发送纯文本；图片模式缺少浏览器时会自动改用文本"
+        "hint": "image 全部发图片，combined 概览发窄版图片、详情发文本（手机电脑兼顾），text 全部发纯文本；图片模式缺少浏览器时会自动改用文本"
     },
     "network_rate_unit": {
         "description": "网络速率单位",
@@ -30,6 +31,18 @@
             "Mbps"
         ],
         "hint": "MiB/s 按 1024 进制显示（KiB/s、MiB/s）；Mbps 按标准 10^6 bit/s 显示"
+    },
+    "network_interface": {
+        "description": "统计网卡",
+        "type": "string",
+        "default": "",
+        "hint": "留空统计全部物理网卡；填网卡名（如 eth0）只统计该网卡"
+    },
+    "include_virtual": {
+        "description": "包含虚拟网卡",
+        "type": "bool",
+        "default": false,
+        "hint": "开启后把 docker0、br-*、veth* 等虚拟网卡计入流量；宿主机上多容器场景会重复计算，建议保持关闭"
     },
     "disk_path": {
         "description": "磁盘统计路径",
@@ -93,7 +106,7 @@
         "description": "显示容器信息",
         "type": "bool",
         "default": true,
-        "hint": "Docker 容器数量和虚拟网卡、网桥数量"
+        "hint": "Docker 容器数量、异常容器列表和虚拟网卡、网桥数量"
     },
     "show_network": {
         "description": "显示网络统计",

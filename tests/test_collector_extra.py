@@ -374,5 +374,53 @@ class CollectMemorySourceTests(unittest.TestCase):
         self.assertEqual(data["swap"]["total"], 2097152 * 1024)
 
 
+class CgroupSwapTests(unittest.TestCase):
+    """容器内 swap 按 cgroup 限额修正。"""
+
+    def test_v2_swap_limits(self) -> None:
+        fake = FakeCgroupFS(
+            {
+                collector.CGROUP_V2_SWAP_MAX: str(1 * GIB),
+                collector.CGROUP_V2_SWAP_CURRENT: str(256 * MIB),
+            }
+        )
+        with patch.object(collector, "read_text", fake.read):
+            limits = collector.read_cgroup_swap_limits()
+        self.assertEqual(limits, {"swap_limit": 1 * GIB, "swap_current": 256 * MIB})
+        swap = collector.apply_cgroup_swap(
+            {"total": 8 * GIB, "used": 4 * GIB, "free": 4 * GIB, "percent": 50.0}, limits
+        )
+        self.assertEqual(swap["total"], 1 * GIB)
+        self.assertEqual(swap["used"], 256 * MIB)
+        self.assertEqual(swap["free"], 1 * GIB - 256 * MIB)
+        self.assertAlmostEqual(swap["percent"], 25.0)
+        self.assertEqual(swap["source"], "cgroup")
+
+    def test_v2_unlimited_clears_host_swap(self) -> None:
+        fake = FakeCgroupFS({collector.CGROUP_V2_SWAP_MAX: "max"})
+        with patch.object(collector, "read_text", fake.read):
+            limits = collector.read_cgroup_swap_limits()
+        self.assertIsNone(limits["swap_limit"])
+        swap = collector.apply_cgroup_swap(
+            {"total": 8 * GIB, "used": 4 * GIB, "free": 4 * GIB, "percent": 50.0}, limits
+        )
+        self.assertEqual(swap["total"], 0)
+        self.assertEqual(swap["used"], 0)
+
+    def test_v1_memsw_minus_memory(self) -> None:
+        fake = FakeCgroupFS(
+            {
+                collector.CGROUP_V1_SWAP_LIMIT: str(3 * GIB),
+                collector.CGROUP_V1_MEMORY_LIMIT: str(1 * GIB),
+                collector.CGROUP_V1_SWAP_USAGE: str(1 * GIB + 128 * MIB),
+                collector.CGROUP_V1_MEMORY_USAGE: str(256 * MIB),
+            }
+        )
+        with patch.object(collector, "read_text", fake.read):
+            limits = collector.read_cgroup_swap_limits()
+        self.assertEqual(limits["swap_limit"], 2 * GIB)
+        self.assertEqual(limits["swap_current"], 1 * GIB - 128 * MIB)
+
+
 if __name__ == "__main__":
     unittest.main()

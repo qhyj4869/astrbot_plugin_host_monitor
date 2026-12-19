@@ -28,6 +28,8 @@ MAX_IMAGE_AGE = 24 * 3600  # 超过一天的图片会被清理
 LAUNCH_TIMEOUT = 30.0  # 首次启动浏览器（含下载/解压）的等待上限
 RENDER_TIMEOUT = 25.0  # 单张图片的渲染上限
 VIEWPORT_WIDTH = 760
+# 概览图主要在手机上查看：视口收窄到 560，缩放后字号仍清晰
+COMPACT_VIEWPORT_WIDTH = 560
 DEVICE_SCALE = 2  # 2 倍图，手机上不糊
 # 详情页可能很长（分区、进程、容器信息一多就会很高）。整页截图在手机上
 # 需要不停上下滑动，所以把图片高度裁到 2400 CSS 像素以内，保证一张图
@@ -128,7 +130,7 @@ body {
 }
 .row:last-child { border-bottom: none; }
 .row .k { color: #5b6472; white-space: nowrap; }
-.row .v { text-align: right; word-break: break-all; }
+.row .v { text-align: right; overflow-wrap: anywhere; }
 .block { margin-top: 18px; }
 .block h2 {
   font-size: 15px;
@@ -152,7 +154,12 @@ body {
   letter-spacing: 1px;
 }
 """
+_CSS_TEMPLATE = _CSS
 _CSS = _CSS.replace("__WIDTH__", str(VIEWPORT_WIDTH)).replace("__FONT__", _FONT_STACK)
+
+
+def _css_for(width: int) -> str:
+    return _CSS_TEMPLATE.replace("__WIDTH__", str(width)).replace("__FONT__", _FONT_STACK)
 
 
 # --------------------------------------------------------------------------- #
@@ -219,10 +226,10 @@ def _block(title: str, rows: list[str]) -> str:
     return f'<div class="block"><h2>{_esc(title)}</h2>{"".join(rows)}</div>'
 
 
-def _page(title: str, stamp: str, body: str) -> str:
+def _page(title: str, stamp: str, body: str, width: int = VIEWPORT_WIDTH) -> str:
     return (
         "<!DOCTYPE html><html><head><meta charset=\"utf-8\">"
-        f"<style>{_CSS}</style></head><body><div class=\"card\">"
+        f"<style>{_css_for(width)}</style></head><body><div class=\"card\">"
         f'<div class="head"><h1>{_esc(title)}</h1>'
         f'<span class="time">{_esc(stamp)}</span></div>'
         f"{body}<div class=\"foot\">{_esc(DEVELOPER_LINE)}</div>"
@@ -237,8 +244,18 @@ def _pair(used: float, total: float) -> str:
 def _cpu_core_text(cpu: dict[str, Any]) -> str:
     freq = f" / {cpu['mhz'] / 1000:.2f}GHz" if cpu.get("mhz") else ""
     if cpu.get("physical_cores") and cpu["physical_cores"] != cpu.get("logical_cores"):
-        return f"{cpu['physical_cores']} 物理核 / {cpu['logical_cores']} 线程{freq}"
-    return f"{cpu.get('logical_cores', 0)} 核心{freq}"
+        text = f"{cpu['physical_cores']} 物理核 / {cpu['logical_cores']} 线程{freq}"
+    else:
+        text = f"{cpu.get('logical_cores', 0)} 核心{freq}"
+    if cpu.get("quota_cores"):
+        text += f"（配额 {cpu['quota_cores']:g} 核）"
+    return text
+
+
+def _quota_cores_text(cpu: dict[str, Any]) -> str:
+    if cpu.get("quota_cores"):
+        return f"{cpu.get('logical_cores', 0)} 核心（配额 {cpu['quota_cores']:g} 核）"
+    return f"{cpu.get('logical_cores', 0)} 核心"
 
 
 def _virtualization_text(host: dict[str, Any]) -> str:
@@ -254,7 +271,10 @@ def _clock(ts: float | None = None) -> str:
 # 1. 状态概览卡片（/服务器状态）
 # --------------------------------------------------------------------------- #
 def build_compact_html(
-    snapshot: dict[str, Any], *, network_rate_unit: str = "mib"
+    snapshot: dict[str, Any],
+    *,
+    network_rate_unit: str = "mib",
+    width: int = COMPACT_VIEWPORT_WIDTH,
 ) -> str:
     cpu = snapshot.get("cpu") or {}
     host = snapshot.get("host") or {}
@@ -272,7 +292,7 @@ def build_compact_html(
             _tile(
                 "CPU利用",
                 cpu.get("usage", 0.0),
-                f"{cpu.get('logical_cores', 0)} 核心",
+                _quota_cores_text(cpu),
             ),
             _tile(
                 "运行内存",
@@ -330,7 +350,7 @@ def build_compact_html(
     )
 
     body = f'<div class="tiles">{tiles}</div><div class="rows">{rows}</div>'
-    return _page(TITLE, _clock(), body)
+    return _page(TITLE, _clock(), body, width=width)
 
 
 # --------------------------------------------------------------------------- #
@@ -373,7 +393,7 @@ def _resource_tiles(snapshot: dict[str, Any]) -> str:
         mem_sub += f"（可用 {human_bytes(memory.get('available', 0))}）"
     return "".join(
         [
-            _tile("CPU利用", cpu.get("usage", 0.0), f"{cpu.get('logical_cores', 0)} 核心"),
+            _tile("CPU利用", cpu.get("usage", 0.0), _quota_cores_text(cpu)),
             _tile("运行内存", memory.get("percent", 0.0), mem_sub),
             _tile(
                 "虚拟内存",
@@ -470,10 +490,18 @@ def _container_rows(snapshot: dict[str, Any]) -> list[str]:
         if containers.get("available")
         else "未检测到 Docker"
     )
-    return [
+    rows = [
         _row("容器数量", total_text),
         _row("虚拟网桥", f"{containers.get('networks', 0)}个"),
     ]
+    abnormal = [
+        f"{item.get('name', '?')}({item.get('state') or '未知'})"
+        for item in (containers.get("items") or [])
+        if str(item.get("state") or "").lower() != "running"
+    ]
+    if abnormal:
+        rows.append(_row("异常容器", "、".join(abnormal[:6])))
+    return rows
 
 
 def _process_rows(
@@ -512,6 +540,7 @@ def build_detail_html(
     disk_path: str = "/",
     sections: dict[str, bool] | None = None,
     network_rate_unit: str = "mib",
+    width: int = VIEWPORT_WIDTH,
 ) -> str:
     sections = sections or {}
     blocks: list[str] = []
@@ -567,7 +596,7 @@ def build_detail_html(
             _block("【采集错误】", [_row("异常项", item) for item in errors[:5]])
         )
 
-    return _page(TITLE, _clock(), "".join(blocks))
+    return _page(TITLE, _clock(), "".join(blocks), width=width)
 
 
 # --------------------------------------------------------------------------- #
@@ -593,6 +622,7 @@ class ImageRenderer:
         self._last_used = 0.0
         self._idle_task: asyncio.Task | None = None
         self._closed = False  # close() 置位后，任何 render() 都立即失败
+        self._last_prune = 0.0  # 上次清理图片的 monotonic 时刻（0 表示尚未清理）
 
     # ---------------------------------------------------------------- 内部
     def _browser_available(self) -> bool:
@@ -709,6 +739,7 @@ class ImageRenderer:
 
     def _prune(self) -> None:
         """删除过期图片，并限制总张数（只清理本插件生成的文件）。"""
+        self._last_prune = time.monotonic()
         try:
             files = [
                 os.path.join(self.out_dir, name)
@@ -732,6 +763,12 @@ class ImageRenderer:
             else:
                 keep.append(path)
 
+    def prune_if_due(self, interval: float = 3600.0) -> None:
+        """按间隔兜底清理旧图片；文本模式下也常驻清理，避免旧 PNG 堆积。"""
+        if time.monotonic() - self._last_prune < interval:
+            return
+        self._prune()
+
     # ---------------------------------------------------------------- 对外
     async def render(
         self,
@@ -739,6 +776,7 @@ class ImageRenderer:
         *,
         prefix: str = "status",
         max_height: float | None = None,
+        viewport_width: int = VIEWPORT_WIDTH,
     ) -> tuple[str | None, str | None]:
         """把 HTML 渲染成 PNG。
 
@@ -782,7 +820,7 @@ class ImageRenderer:
             context = None
             try:
                 context = await browser.new_context(
-                    viewport={"width": VIEWPORT_WIDTH, "height": 600},
+                    viewport={"width": viewport_width, "height": 600},
                     device_scale_factor=DEVICE_SCALE,
                 )
                 page = await context.new_page()
@@ -810,7 +848,7 @@ class ImageRenderer:
                     # 页面可能比默认视口窄，裁剪宽度取二者较小值，避免右边留白。
                     viewport = page.viewport_size or {}
                     clip_width = min(
-                        VIEWPORT_WIDTH, viewport.get("width") or VIEWPORT_WIDTH
+                        viewport_width, viewport.get("width") or viewport_width
                     )
                     await asyncio.wait_for(
                         page.screenshot(

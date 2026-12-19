@@ -46,5 +46,16 @@ class ClipHeightTests(unittest.TestCase):
         self.assertEqual(renderer.clip_height(3000), 2400)
 
 
+class CompactLayoutTests(unittest.TestCase):
+    def test_compact_html_uses_narrow_viewport(self):
+        html = renderer.build_compact_html({})
+        self.assertIn(f"width: {renderer.COMPACT_VIEWPORT_WIDTH}px", html)
+        self.assertNotIn(f"width: {renderer.VIEWPORT_WIDTH}px", html)
+
+    def test_detail_html_keeps_wide_viewport(self):
+        html = renderer.build_detail_html({})
+        self.assertIn(f"width: {renderer.VIEWPORT_WIDTH}px", html)
+
+
 if __name__ == "__main__":
     unittest.main()

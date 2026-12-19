@@ -78,13 +78,14 @@ def build_compact_report(
         _TITLE_RULE,
         f"系统版本:{os_version(snapshot)}",
         f"内核版本:{host.get('kernel') or '未知'}",
-        "运行负载:{percent:.0f}% ({l1:.2f}，{l5:.2f}，{l15:.2f})".format(
+        f"CPU型号:{cpu.get('model') or '未知处理器'}",
+        "",
+        "运行负载:{percent:.0f}% ({l1:.2f} / {l5:.2f} / {l15:.2f})".format(
             percent=load.get("percent", 0.0),
             l1=load.get("load1", 0.0),
             l5=load.get("load5", 0.0),
             l15=load.get("load15", 0.0),
         ),
-        f"CPU型号:{cpu.get('model') or '未知处理器'}",
         f"CPU利用:{cpu.get('usage', 0.0):.0f}% {cpu.get('logical_cores', 0)}核心",
         f"运行内存:{memory.get('percent', 0.0):.0f}% ("
         f"{human_bytes(mem_used)}/{human_bytes(mem_total)})",
@@ -97,6 +98,7 @@ def build_compact_report(
     else:
         lines.append("虚拟内存:未启用 (0B/0B)")
 
+    lines.append("")
     if storage_total:
         lines.append(
             f"存储空间:{storage_percent:.0f}% ("
@@ -116,6 +118,7 @@ def build_compact_report(
     )
     lines.append(f"运行进程:{processes.get('processes', 0)}个")
     lines.append(f"网络连接:{connections.get('total', 0)}个")
+    lines.append("")
     lines.append(f"运行环境:{(snapshot.get('scope') or {}).get('label', '未知')}")
     lines.append(f"当前时间:{snapshot_time(snapshot)}")
     lines.append(f"开机时长:{format_uptime_dhms(snapshot.get('uptime', 0.0))}")
@@ -168,12 +171,18 @@ def _section_resource(snapshot: dict[str, Any]) -> list[str]:
     ]
 
     cpu_line = f" CPU利用:{cpu.get('usage', 0.0):.0f}%"
+    extras: list[str] = []
+    quota_cores = cpu.get("quota_cores")
+    if quota_cores:
+        extras.append(f"配额 {quota_cores:g} 核 / 宿主机 {cpu.get('logical_cores', 0)} 核")
     per_core = cpu.get("per_core") or []
     if per_core:
         shown = " ".join(f"{value:.0f}%" for value in per_core[:8])
         if len(per_core) > 8:
             shown += f" …共{len(per_core)}核"
-        cpu_line += f" (各核心 {shown})"
+        extras.append(f"各核心 {shown}")
+    if extras:
+        cpu_line += f" ({'，'.join(extras)})"
     lines.append(cpu_line)
 
     mem_total = memory.get("total", 0)
@@ -244,11 +253,20 @@ def _section_container(snapshot: dict[str, Any]) -> list[str]:
         total_text = f"{containers.get('total', 0)}个"
     else:
         total_text = "未检测到 Docker"
-    return [
+    lines = [
         "【容器信息】",
         f" 容器数量:{total_text}",
         f" 虚拟网桥:{containers.get('networks', 0)}个",
     ]
+    items = containers.get("items") or []
+    abnormal = [
+        f"{item.get('name', '?')}({item.get('state') or '未知'})"
+        for item in items
+        if str(item.get("state") or "").lower() != "running"
+    ]
+    if abnormal:
+        lines.append(f" 异常容器:{'、'.join(abnormal[:6])}")
+    return lines
 
 
 def _section_network(

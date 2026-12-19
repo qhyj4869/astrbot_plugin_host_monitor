@@ -172,6 +172,23 @@ class ReportTests(unittest.TestCase):
         self.assertIn("网络流量:上传 100B　下载 200B", report)
         self.assertNotIn("数据范围", report)
 
+    def test_compact_grouped_with_blank_lines(self) -> None:
+        report = textreports.build_compact_report(sample_snapshot())
+        lines = report.splitlines()
+        self.assertIn("", lines)  # 有分组空行
+        self.assertIn("运行负载:25% (0.50 / 0.40 / 0.30)", report)
+        # 系统信息后空行、网络信息后空行
+        self.assertNotIn("运行负载:25% (0.50，0.40，0.30)", report)
+        self.assertEqual(lines.count(""), 3)
+
+    def test_detail_quota_and_per_core_merged_in_one_paren(self) -> None:
+        snapshot = sample_snapshot()
+        snapshot["cpu"]["quota_cores"] = 1.5
+        report = textreports.build_detail_report(snapshot)
+        self.assertIn(
+            "CPU利用:12% (配额 1.5 核 / 宿主机 2 核，各核心 10% 14%)", report
+        )
+
     def test_detail_includes_configured_disk_path(self) -> None:
         report = textreports.build_detail_report(sample_snapshot(), disk_path="/www")
         self.assertIn("/dev/sdc1 → 被挂载到 /www", report)
@@ -183,6 +200,33 @@ class ReportTests(unittest.TestCase):
         self.assertIn("虚拟网桥:4个", report)
         self.assertIn("虚拟架构:KVM", report)
         self.assertNotIn("【扩展指标】", report)
+
+    def test_detail_lists_abnormal_containers(self) -> None:
+        snapshot = sample_snapshot()
+        snapshot["containers"]["items"] = [
+            {"name": "AstrBot-KTZ", "state": "running", "image": "img"},
+            {"name": "LLBot-ZJS", "state": "exited", "image": "img"},
+        ]
+        report = textreports.build_detail_report(snapshot)
+        self.assertIn("异常容器:LLBot-ZJS(exited)", report)
+        self.assertNotIn("AstrBot-KTZ(running)", report)
+        html_report = renderer.build_detail_html(snapshot)
+        self.assertIn("异常容器", html_report)
+        self.assertIn("LLBot-ZJS(exited)", html_report)
+
+    def test_detail_shows_quota_cores(self) -> None:
+        snapshot = sample_snapshot()
+        snapshot["cpu"]["quota_cores"] = 1.5
+        report = textreports.build_detail_report(snapshot)
+        self.assertIn("配额 1.5 核 / 宿主机 2 核", report)
+        html_report = renderer.build_detail_html(snapshot)
+        self.assertIn("配额 1.5 核", html_report)
+
+    def test_compact_shows_quota_cores_in_image(self) -> None:
+        snapshot = sample_snapshot()
+        snapshot["cpu"]["quota_cores"] = 1.0
+        html_report = renderer.build_compact_html(snapshot)
+        self.assertIn("配额 1 核", html_report)
 
     def test_detail_container_env_hides_counts(self) -> None:
         snapshot = sample_snapshot()
@@ -356,6 +400,8 @@ class ConfigTests(unittest.TestCase):
             self.assertIn(key, schema)
         self.assertNotIn("extended_metrics", schema)
         self.assertIn("show_container", schema)
+        self.assertIn("network_interface", schema)
+        self.assertIn("include_virtual", schema)
 
     def test_version_single_sourced_from_metadata(self) -> None:
         from astrbot_plugin_host_monitor.main import PLUGIN_VERSION
@@ -465,6 +511,22 @@ class RendererTests(unittest.IsolatedAsyncioTestCase):
             image_renderer._prune()
             self.assertTrue(foreign.exists())
             self.assertFalse(expired.exists())
+
+    def test_prune_if_due_respects_interval(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            expired = Path(tmp) / "compact-20200101-000000-000.png"
+            expired.write_bytes(b"x")
+            old = time.time() - 2 * 24 * 3600
+            os.utime(expired, (old, old))
+            image_renderer = renderer.ImageRenderer(tmp)
+            image_renderer.prune_if_due()
+            self.assertFalse(expired.exists())
+            # 间隔内不重复清理
+            again = Path(tmp) / "compact-20200101-000001-000.png"
+            again.write_bytes(b"x")
+            os.utime(again, (old, old))
+            image_renderer.prune_if_due()
+            self.assertTrue(again.exists())
 
 
 class RateLimitTests(unittest.TestCase):

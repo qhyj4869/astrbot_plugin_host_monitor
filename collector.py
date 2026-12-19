@@ -19,8 +19,6 @@ import os
 import platform
 import re
 import shutil
-import socket
-import struct
 import subprocess
 import time
 from typing import Any, Callable
@@ -69,11 +67,6 @@ except ImportError:  # 单测按文件路径单独加载 collector.py 时没有�
         sanitize_field,
     )
 
-try:  # fcntl 仅 Linux 提供；非 Linux 平台导入本模块时不应失败
-    import fcntl  # type: ignore[import-not-found]
-except ImportError:  # pragma: no cover - 非 Linux 环境
-    fcntl = None  # type: ignore[assignment]
-
 try:  # pwd 仅 Unix 提供；模块在非 Linux 环境也应能导入（便于开发/单测）
     import pwd  # type: ignore[import-not-found]
 except ImportError:  # pragma: no cover - 非 Linux 环境
@@ -112,6 +105,10 @@ CGROUP_V1_MEMORY_LIMIT = "/sys/fs/cgroup/memory/memory.limit_in_bytes"
 CGROUP_V1_MEMORY_USAGE = "/sys/fs/cgroup/memory/memory.usage_in_bytes"
 CGROUP_V1_CPU_QUOTA = "/sys/fs/cgroup/cpu/cpu.cfs_quota_us"
 CGROUP_V1_CPU_PERIOD = "/sys/fs/cgroup/cpu/cpu.cfs_period_us"
+CGROUP_V2_SWAP_MAX = "/sys/fs/cgroup/memory.swap.max"
+CGROUP_V2_SWAP_CURRENT = "/sys/fs/cgroup/memory.swap.current"
+CGROUP_V1_SWAP_LIMIT = "/sys/fs/cgroup/memory/memory.memsw.limit_in_bytes"
+CGROUP_V1_SWAP_USAGE = "/sys/fs/cgroup/memory/memory.memsw.usage_in_bytes"
 # cgroup v1 用接近 ULONG_MAX 的哨兵值表示“无限制”（通常 9223372036854771712），
 # 超过该阈值一律视为未设限，避免把天文数字当成真实内存上限
 CGROUP_UNLIMITED_BYTES = 1 << 60
@@ -234,6 +231,7 @@ def run_command(
             errors="ignore",
             timeout=timeout,
             check=False,
+            stdin=subprocess.DEVNULL,
         )
     except (OSError, subprocess.SubprocessError) as exc:
         logger.debug("外部命令失败 %r: %s", command, exc)
@@ -548,6 +546,59 @@ def read_cgroup_limits() -> dict[str, Any]:
     }
 
 
+def read_cgroup_swap_limits() -> dict[str, int | None]:
+    """读取当前进程所在 cgroup 的 swap 限额与用量；读不到即为 None。
+
+    容器内 /proc/meminfo 的 swap 是宿主机口径，有 cgroup swap 限额时
+    以限额为准；未设限时上层不展示 swap，避免误导。
+    """
+    swap_limit: int | None = None
+    swap_current: int | None = None
+
+    raw_max = _read_cgroup_text(CGROUP_V2_SWAP_MAX)
+    if raw_max is not None:
+        swap_limit = _parse_cgroup_memory_limit(raw_max)
+        swap_current = _cgroup_int(_read_cgroup_text(CGROUP_V2_SWAP_CURRENT))
+        return {"swap_limit": swap_limit, "swap_current": swap_current}
+
+    # cgroup v1：memsw 记录 memory+swap 合计，需要减去 memory 部分
+    memsw_limit = _parse_cgroup_memory_limit(_read_cgroup_text(CGROUP_V1_SWAP_LIMIT))
+    mem_limit = _parse_cgroup_memory_limit(_read_cgroup_text(CGROUP_V1_MEMORY_LIMIT))
+    if memsw_limit is not None and mem_limit is not None and memsw_limit > mem_limit:
+        swap_limit = memsw_limit - mem_limit
+    memsw_usage = _cgroup_int(_read_cgroup_text(CGROUP_V1_SWAP_USAGE))
+    mem_usage = _cgroup_int(_read_cgroup_text(CGROUP_V1_MEMORY_USAGE))
+    if memsw_usage is not None and mem_usage is not None:
+        swap_current = max(memsw_usage - mem_usage, 0)
+    return {"swap_limit": swap_limit, "swap_current": swap_current}
+
+
+def apply_cgroup_swap(
+    swap: dict[str, Any], limits: dict[str, Any] | None = None
+) -> dict[str, Any]:
+    """用 cgroup swap 限额修正 /proc 口径的 swap 数据（返回新字典）。
+
+    仅当限额有效时覆盖；否则清空（容器内未设 swap 限额时，
+    /proc 的宿主机 swap 不应展示为容器用量）。
+    """
+    result = dict(swap or {})
+    limits = limits or {}
+    limit = limits.get("swap_limit")
+    if not limit or limit <= 0:
+        result.update({"total": 0, "used": 0, "free": 0, "percent": 0.0})
+        result["source"] = "cgroup"
+        return result
+    current = limits.get("swap_current")
+    used = int(current) if isinstance(current, (int, float)) and current >= 0 else 0
+    used = min(used, int(limit))
+    result["total"] = int(limit)
+    result["used"] = used
+    result["free"] = max(int(limit) - used, 0)
+    result["percent"] = used / int(limit) * 100 if limit else 0.0
+    result["source"] = "cgroup"
+    return result
+
+
 def apply_cgroup_memory(
     memory: dict[str, Any], limits: dict[str, Any] | None = None
 ) -> dict[str, Any]:
@@ -758,85 +809,6 @@ def read_net_counters(
     return sent, received
 
 
-def _ipv4_of(ifname: str) -> str:
-    """通过 ioctl 读取网卡 IPv4 地址（无 ip 命令依赖）。"""
-    if fcntl is None:
-        return ""
-    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    try:
-        packed = struct.pack("256s", ifname[:15].encode("utf-8"))
-        result = socket.inet_ntoa(fcntl.ioctl(sock.fileno(), 0x8915, packed)[20:24])
-        return result
-    except OSError:
-        return ""
-    finally:
-        sock.close()
-
-
-def collect_net_interfaces(
-    interface: str = "", include_virtual: bool = False
-) -> list[dict[str, Any]]:
-    """网卡列表：名称、IPv4、MAC、累计流量、是否启用。
-
-    未显式指定 interface 时默认排除 lo 与 docker/veth 等虚拟网卡，
-    include_virtual=True 时一并列出（与 ``read_net_counters`` 口径一致）。
-
-    注：采集热路径目前不再调用本函数（network.interfaces 未被任何渲染器
-    展示），保留供调试与后续接入。
-    """
-    items: list[dict[str, Any]] = []
-    # 先从 /proc/net/dev 取累计流量
-    counters: dict[str, tuple[int, int]] = {}
-    try:
-        for line in read_text(PROC_NET_DEV).splitlines()[2:]:
-            name, _, rest = line.partition(":")
-            name = name.strip()
-            if not name:
-                continue
-            fields = rest.split()
-            try:
-                counters[name] = (int(fields[0]), int(fields[8]))
-            except (IndexError, ValueError):
-                continue
-    except OSError:
-        pass
-
-    for name, (received, sent) in counters.items():
-        if interface:
-            # 显式指定网卡时不跳过 lo（network_interface="lo" 应当可用）
-            if name != interface:
-                continue
-        else:
-            # 未显式指定时才跳过回环网卡
-            if name == "lo":
-                continue
-            if not include_virtual and is_virtual_interface(name):
-                continue
-        state = ""
-        mac = ""
-        try:
-            state = read_text(os.path.join(SYS_NET, name, "operstate")).strip()
-        except OSError:
-            pass
-        try:
-            mac = read_text(os.path.join(SYS_NET, name, "address")).strip()
-        except OSError:
-            pass
-        items.append(
-            {
-                "name": name,
-                "ipv4": _ipv4_of(name),
-                "mac": mac,
-                "rx": received,
-                "tx": sent,
-                "state": state,
-                "up": state.lower() in ("up", "unknown", ""),
-            }
-        )
-    items.sort(key=lambda item: (not item["up"], item["name"]))
-    return items
-
-
 def collect_connections() -> dict[str, int]:
     """网络连接数统计：总数、已建立、监听、TIME_WAIT。
 
@@ -962,18 +934,22 @@ def top_processes(
             {
                 "pid": pid,
                 "name": info["name"],
-                "user": _user_name(info.get("uid", 0)),
                 "cpu_percent": round(max(cpu_percent, 0.0), 1),
                 "memory": info["rss"],
                 "memory_percent": round(info["rss"] / mem_total * 100, 1) if mem_total else 0.0,
                 "threads": info["threads"],
+                "uid": info.get("uid", 0),
             }
         )
     if sort_key == "memory":
         items.sort(key=lambda item: item["memory"], reverse=True)
     else:
         items.sort(key=lambda item: (item["cpu_percent"], item["memory"]), reverse=True)
-    return items[: max(1, limit)]
+    top = items[: max(1, limit)]
+    # 只给最终展示的几条解析用户名，避免为全部进程调用 pwd/getpwuid（NSS 环境可能阻塞）
+    for item in top:
+        item["user"] = _user_name(item.get("uid", 0))
+    return top
 
 
 # --------------------------------------------------------------------------- #
@@ -1287,7 +1263,10 @@ async def collect_snapshot(
         cpu_snapshot["quota_cores"] = quota_cores
 
     load = static.get("load") or {"load1": 0.0, "load5": 0.0, "load15": 0.0}
-    load["percent"] = load["load1"] / cores * 100 if cores else 0.0
+    # 容器内负载按 cgroup CPU 配额折算（与内存口径一致），否则按宿主机核心数
+    load_cores = quota_cores or cores
+    load["percent"] = load["load1"] / load_cores * 100 if load_cores else 0.0
+    load["basis_cores"] = load_cores
 
     memory = static.get("memory") or {}
     host_memory = memory.get("memory") or {}
@@ -1296,6 +1275,16 @@ async def collect_snapshot(
         apply_cgroup_memory(host_memory, cgroup_limits) if host_memory else {}
     )
     mem_total = memory_section.get("total", 0)
+
+    swap_section = memory.get("swap", {})
+    scope_mode = (static.get("scope") or {}).get("mode")
+    if scope_mode == "container":
+        swap_limits = errors.call(
+            "cgroup swap 限额",
+            read_cgroup_swap_limits,
+            {"swap_limit": None, "swap_current": None},
+        )
+        swap_section = apply_cgroup_swap(memory.get("swap", {}), swap_limits)
 
     net_sent, net_recv = after["net"]
     prev_sent, prev_recv = before["net"]
@@ -1357,7 +1346,7 @@ async def collect_snapshot(
         "cpu": cpu_snapshot,
         "load": load,
         "memory": memory_section,
-        "swap": memory.get("swap", {}),
+        "swap": swap_section,
         "partitions": static["partitions"],
         "disk_io": {
             "total_read": disk_read,
