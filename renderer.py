@@ -622,7 +622,7 @@ class ImageRenderer:
         self._last_used = 0.0
         self._idle_task: asyncio.Task | None = None
         self._closed = False  # close() 置位后，任何 render() 都立即失败
-        self._last_prune = 0.0  # 上次清理图片的 monotonic 时刻（0 表示尚未清理）
+        self._last_prune = float("-inf")  # 上次清理图片的 monotonic 时刻；-inf 表示尚未清理
 
     # ---------------------------------------------------------------- 内部
     def _browser_available(self) -> bool:

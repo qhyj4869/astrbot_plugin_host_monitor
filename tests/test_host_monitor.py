@@ -519,14 +519,17 @@ class RendererTests(unittest.IsolatedAsyncioTestCase):
             old = time.time() - 2 * 24 * 3600
             os.utime(expired, (old, old))
             image_renderer = renderer.ImageRenderer(tmp)
-            image_renderer.prune_if_due()
-            self.assertFalse(expired.exists())
-            # 间隔内不重复清理
-            again = Path(tmp) / "compact-20200101-000001-000.png"
-            again.write_bytes(b"x")
-            os.utime(again, (old, old))
-            image_renderer.prune_if_due()
-            self.assertTrue(again.exists())
+            # 新启动的机器（容器/CI runner）monotonic 可能很小，
+            # 首次调用仍必须立即清理，不能被“距 0 秒”误判为未到期
+            with patch.object(renderer.time, "monotonic", return_value=120.0):
+                image_renderer.prune_if_due()
+                self.assertFalse(expired.exists())
+                # 间隔内不重复清理
+                again = Path(tmp) / "compact-20200101-000001-000.png"
+                again.write_bytes(b"x")
+                os.utime(again, (old, old))
+                image_renderer.prune_if_due()
+                self.assertTrue(again.exists())
 
 
 class RateLimitTests(unittest.TestCase):
