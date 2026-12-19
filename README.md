@@ -1,6 +1,17 @@
 # 服务状态
 
+[![tests](https://github.com/qhyj4869/astrbot_plugin_host_monitor/actions/workflows/tests.yml/badge.svg)](https://github.com/qhyj4869/astrbot_plugin_host_monitor/actions/workflows/tests.yml)
+[![license](https://img.shields.io/github/license/qhyj4869/astrbot_plugin_host_monitor)](LICENSE)
+[![version](https://img.shields.io/badge/version-v2.2.0-blue)](CHANGELOG.md)
+![astrbot](https://img.shields.io/badge/AstrBot-%E2%89%A54.0.0-4a7cff)
+
 AstrBot 的 Linux 服务器状态插件，提供状态概览、详情和自检三个命令。数据来自本机 `/proc`、`/sys`、`/etc/os-release` 与 `statvfs`，不访问外部接口。既可直接查看当前值，也支持短时快照缓存，减少重复扫描 `/proc` 的开销。
+
+## 目录
+
+- [功能](#功能) · [环境要求](#环境要求) · [命令](#命令) · [效果图](#效果图) · [输出](#输出)
+- [单位](#单位) · [配置](#配置) · [图片输出](#图片输出) · [权限](#权限)
+- [安装](#安装) · [升级与卸载](#升级与卸载) · [目录结构](#目录结构) · [测试](#测试) · [已知限制](#已知限制) · [版本](#版本)
 
 ## 功能
 
@@ -30,6 +41,16 @@ AstrBot 的 Linux 服务器状态插件，提供状态概览、详情和自检�
 - 同一用户 5 秒内重复请求会被拦截并返回提示（诊断命令不计入限流）。
 - 图片渲染为单并发，渲染繁忙时后续请求自动改用文本。
 - 采集整体超时 40 秒，超时按采集失败处理并返回提示。
+
+## 效果图
+
+概览（`render_mode=image` 窄版图，560px @2x）：
+
+![概览](docs/images/compact.png)
+
+详情（760px 视口，限高 2400 CSS 像素裁剪）：
+
+![详情](docs/images/detail.png)
 
 ## 输出
 
@@ -280,8 +301,13 @@ PY
 
 ## 版本
 
-当前版本：`v2.2.0`
+当前版本：`v2.2.0`（完整变更见 [CHANGELOG.md](CHANGELOG.md)）
 
 作者：轻侯雨筠
 
 仓库：https://github.com/qhyj4869/astrbot_plugin_host_monitor
+
+## 许可证
+
+[MIT](LICENSE)
+
